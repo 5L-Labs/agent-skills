@@ -22,9 +22,14 @@ def get_distance(lat2, lon2):
     return R * c * 1.18
 
 def extract_color(car):
-    """Best-effort extraction of paint color from the listing VDP URL and details."""
-    text = (car.get("vdp_url") or car.get("vdpUrl") or "").lower()
-    trim = (car.get("trim") or "").lower()
+    """Best-effort extraction from listing attributes, URL, and VDP HTML."""
+    for key in ("exterior_color", "exteriorColor", "color", "paint"):
+        value = car.get(key)
+        if isinstance(value, str) and value.strip() and value.strip().upper() != "TBD":
+            return value.strip()
+    vdp_url = car.get("vdp_url") or car.get("vdpUrl") or ""
+    description = car.get("description") or car.get("title") or car.get("name") or ""
+    text = f"{vdp_url} {car.get('trim') or ''} {description}".lower()
     
     color_map = {
         "wind chill": "Wind Chill Pearl",
@@ -33,7 +38,16 @@ def extract_color(car):
         "caviar": "Caviar Black",
         "eminent white": "Eminent White Pearl",
         "eminent-white": "Eminent White Pearl",
-        "nightshade": "Midnight Black (Nightshade)",
+        "nightfall": "Nightfall Mica",
+        "heavy metal": "Heavy Metal",
+        "heavy-metal": "Heavy Metal",
+        "diamond black": "Diamond Black",
+        "diamond-black": "Diamond Black",
+        "baltic gray": "Baltic Gray",
+        "baltic-gray": "Baltic Gray",
+        "cement": "Cement",
+        "incognito": "Incognito",
+        "iridium": "Iridium",
         "blueprint": "Blueprint Blue",
         "supersonic red": "Supersonic Red",
         "supersonic-red": "Supersonic Red",
@@ -66,9 +80,20 @@ def extract_color(car):
     }
     
     for key, val in color_map.items():
-        if key in text or key in trim:
+        if key in text:
             return val
-            
+
+    if vdp_url.lower().startswith(("http://", "https://")):
+        try:
+            response = requests.get(vdp_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=3)
+            if response.status_code == 200:
+                html = response.text.lower()
+                for key, val in color_map.items():
+                    if key in html:
+                        return val
+        except Exception:
+            pass
+
     return "TBD"
 
 # Global cache for listing details
@@ -191,6 +216,10 @@ def abbreviate_color(color_name):
     if not color_name:
         return "TBD"
     c = color_name.upper().strip()
+    if "BLUE" in c:
+        return "Blue"
+    if "RED" in c or "RUBY" in c or "MATADOR" in c:
+        return "Red"
     if "WIND CHILL" in c or "PEARL" in c:
         return "Pearl"
     if "BLACK" in c or "CAVIAR" in c:
@@ -201,10 +230,6 @@ def abbreviate_color(color_name):
         return "Storm"
     if "CEMENT" in c:
         return "Cement"
-    if "BLUE" in c:
-        return "Blue"
-    if "RED" in c or "RUBY" in c or "MATADOR" in c:
-        return "Red"
     if "GRAY" in c or "GREY" in c or "INCOGNITO" in c or "CLOUDBURST" in c:
         return "Gray"
     if "WHITE" in c:
@@ -246,7 +271,7 @@ def get_features_summary(car, make, model, api_key):
         has_pvm = any(kw in text_to_scan for kw in pvm_keywords)
         has_capt = any(kw in text_to_scan for kw in capt_keywords)
         
-        if (not has_pano or not has_pvm or not has_capt) and vdp_url and vdp_url.startswith("http"):
+        if (not has_pano or not has_pvm or not has_capt) and vdp_url and vdp_url.lower().startswith(("http://", "https://")):
             try:
                 headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:151.0) Gecko/20100101 Firefox/151.0"}
                 r = requests.get(vdp_url, headers=headers, timeout=3)
@@ -276,7 +301,7 @@ def get_features_summary(car, make, model, api_key):
         has_tech = any(kw in text_to_scan for kw in tech_keywords)
         has_capt = any(kw in text_to_scan for kw in capt_keywords)
         
-        if (not has_ml or not has_tech or not has_capt) and vdp_url and vdp_url.startswith("http"):
+        if (not has_ml or not has_tech or not has_capt) and vdp_url and vdp_url.lower().startswith(("http://", "https://")):
             try:
                 headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:151.0) Gecko/20100101 Firefox/151.0"}
                 r = requests.get(vdp_url, headers=headers, timeout=3)
@@ -300,7 +325,7 @@ def get_features_summary(car, make, model, api_key):
         hk_keywords = ["HARMAN KARDON", "HARMAN/KARDON", "HK SOUND", "HK AUDIO", "19-SPEAKER", "19 SPEAKER"]
         
         has_hk = any(kw in text_to_scan for kw in hk_keywords)
-        if not has_hk and vdp_url and vdp_url.startswith("http"):
+        if not has_hk and vdp_url and vdp_url.lower().startswith(("http://", "https://")):
             try:
                 headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:151.0) Gecko/20100101 Firefox/151.0"}
                 r = requests.get(vdp_url, headers=headers, timeout=3)
@@ -325,7 +350,7 @@ def get_features_summary(car, make, model, api_key):
         
     return features_str
 
-def car_matches_profile(car, make, model, trim, vin_prefix, req_keywords, requires_awd, requires_hybrid):
+def car_matches_profile(car, make, model, trim, vin_prefix, req_keywords, requires_awd, requires_hybrid, target_year=None):
     car_trim = (car.get("trim") or "").lower()
     car_vin = (car.get("vin") or "").upper()
     price = car.get("price")
@@ -333,7 +358,14 @@ def car_matches_profile(car, make, model, trim, vin_prefix, req_keywords, requir
     
     if price is None or not car_vin:
         return False
-        
+
+    if target_year is not None:
+        try:
+            if int(car.get("year")) != int(target_year):
+                return False
+        except (ValueError, TypeError):
+            return False
+
     # Powertrain matching
     if vin_prefix and len(car_vin) > 9:
         if make.lower() == "toyota" or make.lower() == "lexus":
@@ -432,9 +464,10 @@ def get_listings_for_trim(target, api_key, project_root):
     requires_hybrid = target.get("requires_hybrid")
     if requires_hybrid is None:
         requires_hybrid = "hybrid" in trim.lower()
-        
+
+    target_year = target.get("year")
     for car in listings:
-        if car_matches_profile(car, make, model, trim, vin_prefix, req_keywords, requires_awd, requires_hybrid):
+        if car_matches_profile(car, make, model, trim, vin_prefix, req_keywords, requires_awd, requires_hybrid, target_year):
             lat = car.get("latitude")
             lon = car.get("longitude")
             dist = get_distance(lat, lon)
@@ -457,7 +490,7 @@ def get_listings_for_trim(target, api_key, project_root):
                     if car_make.lower() != make.lower() or model.lower() not in car_model.lower():
                         continue
                         
-                    if car_matches_profile(car, make, model, trim, vin_prefix, req_keywords, requires_awd, requires_hybrid):
+                    if car_matches_profile(car, make, model, trim, vin_prefix, req_keywords, requires_awd, requires_hybrid, target_year):
                         lat = car.get("latitude")
                         lon = car.get("longitude")
                         dist = get_distance(lat, lon)
@@ -715,15 +748,15 @@ def main():
             if urls:
                 print()
                 for i, (vid, url) in enumerate(urls, 1):
-                    if url:
-                        print(f"{i}. {url}")
-            # Benchmark: cheapest active listing on market
-            cheapest_dealer = listings[0].get("dealer_name") or "Dealer"
-            cheapest_state = listings[0].get("state", "??")
-            cheapest_dist = listings[0].get("computed_distance", float('inf'))
-            print(f"\n*Benchmark: cheapest active ${cheapest_price:,.0f} — {cheapest_dealer[:18]} {cheapest_state} {cheapest_dist:.0f}mi*")
+                    print(f"{i}. {url or 'N/A'}")
         else:
             print("*No new listings appeared on the market since last check.*")
+
+        # Benchmark is useful even when every active listing has already been seen.
+        cheapest_dealer = listings[0].get("dealer_name") or "Dealer"
+        cheapest_state = listings[0].get("state", "??")
+        cheapest_dist = listings[0].get("computed_distance", float('inf'))
+        print(f"\n*Benchmark: cheapest active ${cheapest_price:,.0f} — {cheapest_dealer[:18]} {cheapest_state} {cheapest_dist:.0f}mi*")
         
     # Update global state of seen VINs
     save_seen_listings(new_seen_vins, state_path)

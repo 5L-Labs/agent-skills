@@ -19,9 +19,13 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
 
-WTR = "/opt/data/repos/agent-skills/media/waytoagi-reader"
+from waytoagi_translate import _needs_translation
+
+WTR = str(Path(__file__).resolve().parents[1])
 # Sibling helper scripts (translate/content) live in the SAME directory as this
 # pipeline — in the consumption skill dir (/opt/data/skills/.../scripts/), NOT
 # under the repo's scripts/ dir. Resolve them relative to this file so the
@@ -37,7 +41,7 @@ PY = sys.executable  # inherit the interpreter that launched us (cron venv, etc.
 SUBENV = dict(os.environ)
 SUBENV["PYTHONPATH"] = READER_SRC + (os.pathsep + SUBENV["PYTHONPATH"]
                                      if SUBENV.get("PYTHONPATH") else "")
-HOST = os.environ.get("WAYTOAGI_TRANSLATE_HOST", "http://lunarbeacon.newyork.nicklange.family:11434")
+HOST = os.environ.get("WAYTOAGI_TRANSLATE_HOST", "http://192.168.100.10:11434")
 MODEL = os.environ.get("WAYTOAGI_TRANSLATE_MODEL", "qwen3.8")
 OUT = {  # scope -> (output_path, translate args)
     "daily": ("/tmp/wt_daily_full.json", ["--latest-day"]),
@@ -59,7 +63,7 @@ def run(cmd, **kw):
 
 
 def main(argv=None) -> int:
-    args = sys.argv[1:]
+    args = sys.argv[1:] if argv is None else argv
     if not args or args[0] not in OUT:
         print("usage: waytoagi_pipeline.py <daily|weekly>", file=sys.stderr)
         return 2
@@ -82,6 +86,16 @@ def main(argv=None) -> int:
     if tr.returncode != 0:
         print(f"[err] translate failed: {tr.stderr[-300:]}", file=sys.stderr)
         return 1
+    try:
+        translated = json.loads(tr.stdout)
+        for item in translated["items"]:
+            for field in ("title", "summary"):
+                if _needs_translation(item.get(field) or ""):
+                    if not isinstance(item.get(field + "_en"), str) or not item[field + "_en"].strip():
+                        raise ValueError(f"Missing {field}_en")
+    except (ValueError, KeyError, TypeError) as e:
+        print(f"[err] incomplete title/summary output: {e}", file=sys.stderr)
+        return 1
     print(f"[info] {scope}: titles/summaries translated in {time.time()-t0:.0f}s", file=sys.stderr)
 
     # 3. full article content + translate (the heavy part; this script IS the long runner)
@@ -91,10 +105,33 @@ def main(argv=None) -> int:
     if fc.returncode != 0:
         print(f"[err] content failed: {fc.stderr[-300:]}", file=sys.stderr)
         return 1
+    try:
+        enriched = json.loads(fc.stdout)
+        if len(enriched["items"]) != len(translated["items"]):
+            raise ValueError("Content stage changed item count")
+        for source, item in zip(translated["items"], enriched["items"]):
+            if any(item.get(key) != value for key, value in source.items() if key not in ("content_zh", "content_en")):
+                raise ValueError("Content stage changed source item")
+            if source.get("url"):
+                for field in ("content_zh", "content_en"):
+                    if not isinstance(item.get(field), str) or not item[field].strip():
+                        raise ValueError(f"Missing {field}")
+    except (ValueError, KeyError, TypeError) as e:
+        print(f"[err] incomplete article output: {e}", file=sys.stderr)
+        return 1
     print(f"[info] {scope}: content translated in {time.time()-t0:.0f}s", file=sys.stderr)
 
-    with open(out_path, "w") as f:
-        f.write(fc.stdout)
+    output = Path(out_path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent,
+                                         prefix=output.name + ".", suffix=".tmp", delete=False) as f:
+            temporary = Path(f.name)
+            f.write(fc.stdout)
+        os.replace(temporary, output)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     print(f"[info] wrote {out_path} ({time.time()-t0:.0f}s total)", file=sys.stderr)
     return 0
 

@@ -10,7 +10,7 @@ deterministic with a filesystem translation cache, so re-runs over stable input
 are near-instant and cheap.
 
 Usage:
-    waytoagi update-log --flatten | waytoagi-translate > out_en.json
+    waytoagi update-log --flatten | python3 scripts/waytoagi_translate.py > out_en.json
 
 Env:
     WAYTOAGI_TRANSLATE_HOST  default http://192.168.100.10:11434
@@ -26,9 +26,9 @@ import os
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
+
+from translation_common import post_translation
 
 _SYSTEM_PROMPT = (
     "You are a precise Chinese-to-English translator. For each numbered item [n] "
@@ -59,15 +59,16 @@ def _cache_key(text: str, host: str, model: str) -> str:
 
 
 def _cache_get(cache: Path, text: str, host: str, model: str):
-    p = cache / "v1" / f"{_cache_key(text, host, model)}.json"
+    p = cache / "v2" / f"{_cache_key(text, host, model)}.json"
     try:
-        return json.loads(p.read_text())["en"]
+        en = json.loads(p.read_text())["en"]
+        return en if isinstance(en, str) and en.strip() else None
     except Exception:
         return None
 
 
 def _cache_put(cache: Path, text: str, host: str, model: str, en: str) -> None:
-    p = cache / "v1" / f"{_cache_key(text, host, model)}.json"
+    p = cache / "v2" / f"{_cache_key(text, host, model)}.json"
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps({"zh": text, "en": en}, ensure_ascii=False))
@@ -75,28 +76,23 @@ def _cache_put(cache: Path, text: str, host: str, model: str, en: str) -> None:
 
 
 def _needs_translation(s: str) -> bool:
-    return bool(s) and len(s) >= 2 and bool(_ZH_RE.search(s))
+    return bool(s) and bool(_ZH_RE.search(s))
 
 
 def _post(host: str, model: str, lines: list[str], timeout: int) -> str:
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": "Translate to English:\n\n" + "\n".join(lines)},
-        ],
-        "temperature": 0.1,
-        "max_tokens": 4000,
-        "stream": False,
-    }
-    req = urllib.request.Request(
-        f"{host.rstrip('/')}/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = json.loads(resp.read())
-    return (body.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+    return post_translation(host, model, _SYSTEM_PROMPT, lines, timeout, 4000)
+
+
+def _parse_batch(raw: str, expected: set[int]) -> dict[int, str]:
+    parsed = {}
+    for line in raw.splitlines():
+        m = re.fullmatch(r"\[(\d+)\][ \t]*(\S.*)", line.strip())
+        if not m or int(m[1]) in parsed:
+            raise ValueError("Malformed or duplicate numbered translation")
+        parsed[int(m[1])] = m[2].strip()
+    if set(parsed) != expected:
+        raise ValueError("Incomplete numbered translation")
+    return parsed
 
 
 def _translate_batch(host: str, model: str, texts: list[tuple[int, str]], use_cache: bool) -> dict[int, str]:
@@ -122,8 +118,7 @@ def _translate_batch(host: str, model: str, texts: list[tuple[int, str]], use_ca
         for attempt in range(3):
             try:
                 raw = _post(host, model, lines, timeout=120)
-                parsed = {int(m.group(1)): m.group(2).strip()
-                          for m in re.finditer(r"^\[(\d+)\]\s*(.+)$", raw, re.MULTILINE)}
+                parsed = _parse_batch(raw, {i for i, _ in chunk})
                 for i, _t in chunk:
                     if i in parsed and parsed[i]:
                         out[i] = parsed[i]
@@ -139,22 +134,23 @@ def _translate_batch(host: str, model: str, texts: list[tuple[int, str]], use_ca
             for i, t in chunk:
                 try:
                     en = _post(host, model, [f"[0] {t}"], timeout=60)
-                    m = re.search(r"^\[0\]\s*(.+)$", en, re.MULTILINE)
-                    if m:
-                        out[i] = m.group(1).strip()
-                        if use_cache:
-                            _cache_put(cache, t, host, model, out[i])
+                    out[i] = _parse_batch(en, {0})[0]
+                    if use_cache:
+                        _cache_put(cache, t, host, model, out[i])
                 except Exception as e2:
                     print(f"[warn] per-item {i} failed: {e2}", file=sys.stderr)
+    if any(i not in out for i, _ in todo):
+        raise RuntimeError("Required title/summary translations failed")
     return out
 
 
 def translate_doc(doc: dict, host: str, model: str, use_cache: bool, latest_day_only: bool = False) -> dict:
     items = doc.get("items", [])
     if latest_day_only:
-        days = sorted({i.get("day") for i in items if i.get("day")}, reverse=True)
-        if days:
-            latest = days[0]
+        # The reader preserves the newest-first source feed. In particular,
+        # month/day labels have no year, so numeric sorting breaks at New Year.
+        latest = next((i["day"] for i in items if i.get("day")), None)
+        if latest:
             items = [i for i in items if i.get("day") == latest]
     # Collect all (zh, field, item_index) triples that need translation.
     # The index passed to the batch translator is the position in the flat list.
@@ -170,6 +166,8 @@ def translate_doc(doc: dict, host: str, model: str, use_cache: bool, latest_day_
 
     trans = _translate_batch(host, model, pairs, use_cache)
     for flat, item_idx, f in targets:
+        if _needs_translation(items[item_idx][f]) and not trans.get(flat, "").strip():
+            raise RuntimeError(f"Missing required {f}_en translation")
         if flat in trans:
             items[item_idx][f"{f}_en"] = trans[flat]
     doc["items"] = items
@@ -195,8 +193,12 @@ def main(argv: list[str] | None = None) -> int:
             if isinstance(it.get(f), str) and _needs_translation(it[f]))
     if n:
         print(f"[info] translating {n} zh fields via {args.model} ({args.host})", file=sys.stderr)
+    try:
         doc = translate_doc(doc, args.host, args.model, use_cache=not args.no_cache,
                             latest_day_only=args.latest_day)
+    except Exception as e:
+        print(f"[err] translation failed: {e}", file=sys.stderr)
+        return 1
     json.dump(doc, sys.stdout, ensure_ascii=False, indent=2)
     sys.stdout.write("\n")
     return 0

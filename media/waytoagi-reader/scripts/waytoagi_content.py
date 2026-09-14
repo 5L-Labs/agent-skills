@@ -27,14 +27,15 @@ Env:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
+
+from translation_common import post_translation
 
 _SYSTEM_PROMPT = (
     "You are a precise Chinese-to-English translator. Translate the full article "
@@ -123,13 +124,13 @@ def render_article_text(b):
 
 # ── article fetch + render ─────────────────────────────────────────────────
 
-def fetch_blocks(url: str):
+def fetch_blocks(url: str, *, use_cache=True):
     """Fetch + extract blocks for one article (cached by URL). Returns dict."""
-    sys.path.insert(0, "/opt/data/repos/agent-skills/media/waytoagi-reader/src")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     from waytoagi_reader.cache import cached_fetch
     from waytoagi_reader.client import fetch_html
     from waytoagi_reader.bootstrap import extract_blocks
-    res = cached_fetch(url, fetcher=fetch_html, mode="read+write", ttl=7 * 24 * 3600)
+    res = cached_fetch(url, fetcher=fetch_html, mode="read+write" if use_cache else "no", ttl=7 * 24 * 3600)
     return extract_blocks(res.body)
 
 
@@ -148,53 +149,41 @@ def render_page_body(blocks: dict) -> str:
     seen = set()
 
     def walk(cid, depth=0):
-        if cid in seen or cid not in blocks:
+        if cid not in blocks:
+            raise ValueError(f"Article child block {cid} absent from SSR payload")
+        if cid in seen:
             return
         seen.add(cid)
         b = blocks[cid]
         d = b.get("data") or {}
-        bt = d.get("type")
-        if bt in ("text", "bullet", "quote", "heading1", "heading2", "heading3"):
-            s = render_article_text(b)
-            if s:
-                out.append(s)
+        # Text-bearing code, ordered lists, table cells, etc. use the same
+        # attributed-text contract; containers are traversed even without text.
+        s = render_article_text(b)
+        if s:
+            out.append(s)
         for kid in (d.get("children") or []):
             walk(kid, depth + 1)
 
     for cid in order:
         walk(cid)
-    return "\n".join(out)
+    return "\n\n".join(out)
 
 
 # ── translation (reuse batch logic, char-budget batching) ─────────────────
 
 def _needs_translation(s: str) -> bool:
-    return bool(s) and len(s) >= 2 and bool(_ZH_RE.search(s))
+    return bool(s) and bool(_ZH_RE.search(s))
 
 
 def _batch_chars() -> int:
-    return int(os.environ.get("WAYTOAGI_BATCH_CHARS", "32000"))
+    budget = int(os.environ.get("WAYTOAGI_BATCH_CHARS", "32000"))
+    if budget <= 0:
+        raise ValueError("WAYTOAGI_BATCH_CHARS must be positive")
+    return budget
 
 
 def _post(host, model, lines, timeout):
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": "Translate to English:\n\n" + "\n".join(lines)},
-        ],
-        "temperature": 0.1,
-        "max_tokens": 16000,
-        "stream": False,
-    }
-    req = urllib.request.Request(
-        f"{host.rstrip('/')}/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = json.loads(resp.read())
-    return (body.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+    return post_translation(host, model, _SYSTEM_PROMPT, lines, timeout, 16000)
 
 
 def _translate_text(host, model, text):
@@ -203,36 +192,46 @@ def _translate_text(host, model, text):
     if not _needs_translation(text):
         return text
     batch_chars = _batch_chars()
-    # split into lines (render_page_body joins blocks with \n), group by budget
+    # Prefer paragraph/word boundaries, but also bound a single oversized block.
+    # Keep every source character, including separators, in exactly one chunk.
     chunks = []
-    cur = []
-    cur_len = 0
-    for para in text.split("\n"):
-        pl = len(para)
-        if cur and cur_len + pl > batch_chars:
-            chunks.append("\n".join(cur))
-            cur, cur_len = [], 0
-        cur.append(para)
-        cur_len += pl
-    if cur:
-        chunks.append("\n".join(cur))
+    while text:
+        end = min(len(text), batch_chars)
+        if end < len(text):
+            boundary = max(text.rfind("\n", 0, end), text.rfind(" ", 0, end))
+            if boundary >= 0:
+                end = boundary + 1
+            # Never introduce a broken markdown link at a chunk boundary.
+            for link in re.finditer(r"\[[^\n]*?\]\([^\s]*\)", text):
+                if link.start() < end < link.end():
+                    if link.end() - link.start() > batch_chars:
+                        raise ValueError("Markdown link exceeds --batch-chars; increase the budget")
+                    end = link.start() or link.end()
+                    break
+        chunks.append(text[:end])
+        text = text[end:]
     out = []
     for c in chunks:
+        if not c.strip():
+            continue
         lines = [f"[0] {c}"]
         ok = False
         for attempt in range(3):
             try:
                 raw = _post(host, model, lines, timeout=300)
                 # strip a leading [0] marker if present, keep the whole body
-                m = re.search(r"^\s*\[0\]\s*(.+)$", raw, re.MULTILINE | re.DOTALL)
-                out.append((m.group(1).strip() if m else raw.strip()))
+                m = re.match(r"\s*\[0\]\s*(.+)$", raw, re.DOTALL)
+                translated = m.group(1).strip() if m else raw.strip()
+                if not translated or translated == "[0]":
+                    raise ValueError("Empty article translation")
+                out.append(translated)
                 ok = True
                 break
             except Exception as e:
                 print(f"[warn] content chunk attempt {attempt+1} failed: {e}", file=sys.stderr)
                 time.sleep(1.0 * (attempt + 1))
         if not ok:
-            out.append("")  # mark failure; caller can fall back to summary
+            raise RuntimeError("Article translation chunk failed after retries")
     return "\n\n".join(x for x in out if x)
 
 
@@ -246,15 +245,21 @@ def _content_cache_dir() -> Path:
 
 
 def _content_cache_path(url: str, lang: str) -> Path:
-    import hashlib
     key = hashlib.sha256(url.encode()).hexdigest()
-    return _content_cache_dir() / lang / f"{key}.txt"
+    return _content_cache_dir() / "v2" / lang / f"{key}.txt"
+
+
+def _translation_key(url, source, host, model):
+    return json.dumps([url, source, host.rstrip('/'), model, _SYSTEM_PROMPT, _batch_chars()], ensure_ascii=False)
 
 
 def _cache_get(url, lang):
     p = _content_cache_path(url, lang)
     try:
-        return p.read_text(encoding="utf-8")
+        if time.time() - p.stat().st_mtime >= 7 * 24 * 3600:
+            return None
+        text = p.read_text(encoding="utf-8")
+        return text if text.strip() else None
     except Exception:
         return None
 
@@ -275,13 +280,16 @@ def main(argv=None) -> int:
     ap.add_argument("--model", default=os.environ.get("WAYTOAGI_TRANSLATE_MODEL", "qwen3.8"))
     ap.add_argument("--no-cache", action="store_true", help="Bypass content + translation cache")
     ap.add_argument("--batch-chars", type=int, default=None,
-                    help="Max source chars per translation batch (default env WAYTOAGI_BATCH_CHARS or 2000).")
-    ap.add_argument("--limit", type=int, default=0,
+                    help="Max source chars per translation batch (default env WAYTOAGI_BATCH_CHARS or 32000).")
+    ap.add_argument("--limit", type=int, default=int(os.environ.get("WAYTOAGI_MAX_ARTICLES", "0")),
                     help="Max articles to fetch+translate (0 = all). Useful for dry runs.")
     args = ap.parse_args(argv)
 
-    if args.batch_chars:
+    if args.limit < 0 or (args.batch_chars is not None and args.batch_chars <= 0):
+        ap.error("--limit must be nonnegative and --batch-chars positive")
+    if args.batch_chars is not None:
         os.environ["WAYTOAGI_BATCH_CHARS"] = str(args.batch_chars)
+    _batch_chars()
 
     try:
         doc = json.load(sys.stdin)
@@ -291,39 +299,46 @@ def main(argv=None) -> int:
 
     items = doc.get("items", [])
     fetched = 0
+    failed = 0
     for it in items:
         url = it.get("url")
         if not url:
             continue
         if args.limit and fetched >= args.limit:
             break
-        # content already present?
-        if it.get("content_en"):
-            continue
+        fetched += 1
+        # Input siblings have no provenance; only our versioned cache is trusted.
+        it.pop("content_en", None)
+        it.pop("content_zh", None)
         try:
             zh = _cache_get(url, "zh") if not args.no_cache else None
-            en = _cache_get(url, "en") if not args.no_cache else None
             if zh is None:
-                blocks = fetch_blocks(url)
+                blocks = fetch_blocks(url, use_cache=not args.no_cache)
                 zh = render_page_body(blocks)
                 if not args.no_cache and zh:
                     _cache_put(url, "zh", zh)
-            if en is None and zh:
+            if not zh or not zh.strip():
+                raise ValueError("Article has no renderable body")
+            key = _translation_key(url, zh, args.host, args.model)
+            en = _cache_get(key, "en") if not args.no_cache else None
+            if en is None:
                 en = _translate_text(args.host, args.model, zh)
+                if not en or not en.strip():
+                    raise ValueError("Article has no translated body")
                 if not args.no_cache and en:
-                    _cache_put(url, "en", en)
+                    _cache_put(key, "en", en)
             if zh:
                 it["content_zh"] = zh
             if en:
                 it["content_en"] = en
-            fetched += 1
             print(f"[info] fetched+translated {url} ({len(zh or '')}zh chars -> {len(en or '')}en)", file=sys.stderr)
         except Exception as e:
+            failed += 1
             print(f"[warn] content failed for {url}: {type(e).__name__}: {e}", file=sys.stderr)
 
     json.dump(doc, sys.stdout, ensure_ascii=False, indent=2)
     sys.stdout.write("\n")
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

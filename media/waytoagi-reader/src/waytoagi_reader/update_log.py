@@ -62,7 +62,7 @@ def _render_day(blocks: dict, day_head_id: str) -> dict:
         item = _render_item(blocks, cid)
         if item["title"] or item["summary"] or item["type"] in {"image", "divider"}:
             items.append(item)
-    if heading_text and not items:
+    if missing or (heading_text and not items):
         # Distinguish genuine empties from upstream payload omissions so the
         # operator isn't misled into chasing a phantom encoding bug. Feishu's
         # guest SSR serializes nested block objects only for a recent window of
@@ -75,26 +75,35 @@ def _render_day(blocks: dict, day_head_id: str) -> dict:
                 f"{len(missing)} child block(s) but NONE are present in the SSR payload — "
                 "Feishu omits nested blocks for this (older) part of the archive "
                 "(client-side pagination). Content is not recoverable from this HTML; "
-                "run with --emit-raw-blocks and confirm the ids are referenced but absent.",
+                "run with --emit-raw-blocks (also --archive for archive reads) "
+                f"to inspect missing ids: {', '.join(missing)}.",
                 file=sys.stderr,
             )
         elif missing:
             print(
                 f"[warn] day heading {heading_text!r} ({day_head_id}) has {len(missing)} "
-                f"of {len(referenced)} child block(s) absent from the SSR payload, and the "
-                "remaining present blocks rendered no items.",
+                f"of {len(referenced)} child block(s) absent from the SSR payload; "
+                f"present blocks rendered {len(items)} items. Missing ids: {', '.join(missing)}.",
+                file=sys.stderr,
+            )
+        elif not referenced:
+            print(
+                f"[warn] day heading {heading_text!r} ({day_head_id}) has 0 child blocks "
+                "in the SSR payload.",
                 file=sys.stderr,
             )
         else:
             print(
-                f"[warn] day heading {heading_text!r} ({day_head_id}) has 0 child blocks "
-                "in the SSR payload.",
+                f"[warn] day heading {heading_text!r} ({day_head_id}) has 0 renderable "
+                "children although all referenced blocks are present.",
                 file=sys.stderr,
             )
     return {
         "heading_id": day_head_id,
         "heading": heading_text,
         "items": items,
+        # Keep the signal on the day so CLI date filtering can exclude it.
+        **({"missing_child_ids": missing} if missing else {}),
     }
 
 

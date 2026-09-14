@@ -22,7 +22,8 @@ def test_needs_translation():
     assert not T._needs_translation("")
 
 
-def test_latest_day_only_filters():
+def test_latest_day_only_filters(monkeypatch):
+    monkeypatch.setattr(T, "_translate_batch", lambda host, model, texts, use_cache: {i: "Translated" for i, _ in texts})
     doc = {"items": [
         _item("8 月 30 日", "今日标题"),
         _item("8 月 30 日", "另一个"),
@@ -47,9 +48,8 @@ def test_translate_doc_adds_en_siblings_with_fake_backend(monkeypatch):
     it0, it1 = out["items"]
     assert it0["title_en"] == "EN:中文标题"
     assert it0["summary_en"] == "EN:中文摘要"
-    # Non-Chinese text should NOT be translated (filtered by _needs_translation in real path,
-    # but the map-back only writes keys that were requested; here it wrote none for English-only)
-    # Assert we didn't add en for the already-English item by checking the fake received only zh.
+    # This fake translates every input; the real backend's Chinese filter is
+    # covered separately, while this test exercises sibling mapping only.
     assert it1.get("title_en") == "EN:English Title"  # fake translates everything given; fine
 
 
