@@ -11,6 +11,7 @@ are named in one trailing line), and anything still over SIGNAL_CHUNK is split
 into numbered messages so Signal never truncates it.
 
 Usage: jargon_weekly_notify.py [--dry-run] [--self-test] [--max-terms N]
+                               [--def-chars N] [--force] [--target SIGNAL_TARGET]
 
 Silent (empty stdout) when there are no new terms for the week. State kept in
 /opt/data/references/jargon-weekly-posted.json keyed by ISO year-week so a
@@ -171,17 +172,17 @@ def build_message(terms, registry, omitted=0, def_chars=DEFAULT_DEF_CHARS):
     return "\n".join(lines).rstrip()
 
 
-def send_signal(text, dry):
+def send_signal(text, dry, target=SIGNAL_TARGET):
     if dry:
         parts = split_text(text)
-        print(f"[dry-run] {len(text)} chars, {len(parts)} message(s) to {SIGNAL_TARGET}:\n")
+        print(f"[dry-run] {len(text)} chars, {len(parts)} message(s) to {target}:\n")
         print(text)
         return True
     parts = split_text(text)
     n = len(parts)
     for i, part in enumerate(parts, 1):
         body = part if n == 1 else f"[{i}/{n}]\n{part}"
-        cmd = ["hermes", "send", "--to", SIGNAL_TARGET, "--", body]
+        cmd = ["hermes", "send", "--to", target, "--", body]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if r.returncode != 0:
             print(f"ERROR: hermes send failed rc={r.returncode} on chunk {i}/{n}: "
@@ -206,6 +207,13 @@ def main():
             def_chars = int(sys.argv[i + 1])
         elif a.startswith("--def-chars="):
             def_chars = int(a.split("=", 1)[1])
+    force = "--force" in sys.argv
+    target = SIGNAL_TARGET
+    for i, a in enumerate(sys.argv):
+        if a == "--target" and i + 1 < len(sys.argv):
+            target = sys.argv[i + 1]
+        elif a.startswith("--target="):
+            target = a.split("=", 1)[1]
 
     registry = load_json(REGISTRY_PATHS, True, "jargon registry")
     terms = registry.get("terms", {})
@@ -224,11 +232,14 @@ def main():
         .strftime("%Y-%m-%d")
 
     new_terms = []
-    if wk in posted_weeks and not dry and not self_test:
+    if wk in posted_weeks and not dry and not self_test and not force:
         # Already posted for this ISO week: stay silent, so a re-run (manual
         # trigger, catch-up, retry) can never double-post the same week. A
         # --dry-run still renders, so the post can be inspected any time.
         sys.exit(0)
+    if force and wk in posted_weeks:
+        print(f"FORCED: {wk} is already marked posted; sending anyway to {target}",
+              file=sys.stderr)
     for t, e in sorted(terms.items(), key=lambda kv: kv[1].get("first_seen", "")):
         fs = e.get("first_seen", "")
         if fs >= cutoff:
@@ -255,7 +266,7 @@ def main():
 
     chosen, omitted = select_terms([t for t, _ in new_terms], terms, max_terms)
     text = build_message(chosen, terms, omitted=len(omitted), def_chars=def_chars)
-    if not send_signal(text, dry):
+    if not send_signal(text, dry, target):
         sys.exit(1)
 
     if not dry:
