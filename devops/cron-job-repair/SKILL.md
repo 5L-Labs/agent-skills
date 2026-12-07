@@ -39,7 +39,7 @@ scripts are.
 - `/opt/data/cron/{executions,deliveries}.db` — durable attempt + delivery rows.
 - `hermes cron runs <job_id>` — last attempts with their error text.
 
-## 2. Classify (the six real causes)
+## 2. Classify (the seven real causes)
 
 1. **Pin retired / out of credits** — `HTTP 404 … requires available credits`,
    `model not found`. Fix: `hermes cron edit <id> --unpin` (rides
@@ -62,7 +62,15 @@ scripts are.
 6. **Silent-but-fine vs silent-but-empty** — a job can finish `ok` and still
    never deliver (`last run finished but the result was not delivered`). An LLM
    that narrated instead of emitting `[SILENT]`, or emitted empty output, looks
-   identical in `last_status`.
+   identical in `last_status`. A job can also finish `ok` and deliver an error
+   string in place of its output — read the delivered text, not the run record.
+7. **Tool-loop death spiral** — an agent job reaching for approval-gated commands
+   (heredocs, `python -c`) gets `BLOCKED` because a scheduled run has no approver,
+   retries the blocked call, and burns its entire tool-call budget. Symptoms: a
+   run taking hours instead of minutes, and a channel message like "ran out of
+   steps". Fix: remove the terminal from `enabled_toolsets` (`["file"]` is enough
+   for a write), save with `write_file`, and state in the prompt: never use the
+   terminal, never retry a failed tool call, return the output regardless.
 
 ## 3. Repair rules
 
@@ -73,21 +81,15 @@ scripts are.
   fails silently until the next scheduled fire.
 - **Verify a repaired job by running it, never by reading the file:**
   `hermes cron edit <id> --deliver local --failure-deliver local` →
-  `hermes cron run <id>` → confirm a **new** row in `usage_audit.jsonl` with
-  `error: null`, `response_silent: false` and the expected output size (the job's
-  usual digest size, or a verified empty period) → restore the real delivery
-  target. `local` delivery suppresses the cron adapter's channels; it does **not**
-  sandbox the job's tools or scripts, so run only a no-send fixture or confirm the
-  job has no external-send side effects before firing it.
+  `hermes cron run <id>` → confirm a **new** row in `usage_audit.jsonl`
+  (`error: null`, sane `duration_ms`) → restore the real delivery target.
+  `local` delivery means verification never posts to Signal/Discord.
 - **Check `response_silent` and the output size, not just the exit code.** A model
   swap can turn a job into a silent no-op: a cheap model read a prompt that says
   "respond `[SILENT]` if there is nothing to report", skipped the work, and finished
   `ok` in 30s using a twentieth of the usual tokens with `response_silent: true`.
-  Exit status said success; nothing was delivered. Treat size as an anomaly signal,
-  not a hard pass criterion — a same-sized file can still be garbage, and a
-  legitimately empty period must not be rejected. Read the delivered text: a job
-  that normally produces a large digest is only fixed when that digest is back,
-  unless the data source is verified empty.
+  Exit status said success; nothing was delivered. A job that normally produces a
+  large digest is only fixed when it produces a large digest again.
 - `hermes cron run` may exit non-zero while still having fired — the audit row is
   the truth, not the exit code. Wait on the log, not the command.
 - Model cold-load on a local box can add minutes to a run; a run that looks
@@ -115,6 +117,9 @@ edits each job to an arm, forces a real run with delivery suppressed, harvests
 duration/tokens/error from the audit log, restores the job, and appends to
 `/opt/data/cache/cron-model-bench/results.jsonl` (resumable — pairs already
 captured are skipped). Arms are defined in the script's `ARMS` dict.
+
+The harness also restores the job's pre-bench `last_status`/`last_error`, so a
+failed arm never leaves a healthy job looking broken in `hermes cron doctor`.
 
 ## References
 

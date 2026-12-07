@@ -9,7 +9,9 @@ For each (job, arm) it:
   3. force-fires the job with `hermes cron run` and waits for its audit row
   4. records duration_ms, prompt/completion tokens, error, silence flag and the
      output artifact
-  5. restores the original job definition
+  5. restores the original job definition — including its last-run status, so a
+     failed benchmark arm cannot masquerade as a production failure in
+     `hermes cron doctor`
 
 Usage:
   cron-model-bench.py --jobs b8adeca9096f,e92568122077 [--arms default,qwen,inkling]
@@ -23,7 +25,7 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HOME = Path("/opt/data")
@@ -41,11 +43,8 @@ ARMS: dict[str, dict[str, list[str]]] = {
     "inkling": {"edit": ["--model", "inkling-mini", "--provider", "ollama-qwen3.6:27b", "--pin"]},
     # cheaper hosted candidates (prices are USD per million tokens, from the live
     # /v1/models pricing block; ":batch" variants bill at a discount)
-    # NOTE: v41batch 404s on real cron fires on this account — expected to fail;
-    # it stays only as a documented negative control.
     "v41batch": {"edit": ["--model", "deepseek/deepseek-v4.1-flash:batch", "--provider", "nous", "--pin"]},
     "qwen37f": {"edit": ["--model", "qwen/qwen3.7-flash", "--provider", "nous", "--pin"]},
-    # moving alias: pin the resolved model id before recording reproducible results
     "glmflash": {"edit": ["--model", "~z-ai/glm-flash-latest", "--provider", "nous", "--pin"]},
     "oss120b": {"edit": ["--model", "openai/gpt-oss-120b:batch", "--provider", "nous", "--pin"]},
     "hy4flash": {"edit": ["--model", "tencent/hy4-flash", "--provider", "nous", "--pin"]},
@@ -112,21 +111,61 @@ def newest_output(job_id: str, after: float) -> str | None:
     return str(newest)
 
 
+STATUS_KEYS = ("last_run_at", "last_status", "last_error", "last_delivery_error",
+               "last_delivery_unverified", "last_delivery_queued",
+               "last_delivery_reached_none", "last_fire_error", "last_failure",
+               "failure_streak")
+
+
 def snapshot(job: dict) -> dict:
-    return {k: job.get(k) for k in ("model", "provider", "deliver", "failure_deliver")}
+    keys = ("model", "provider", "deliver", "failure_deliver", *STATUS_KEYS)
+    return {k: job.get(k) for k in keys}
 
 
-def save_preedit_snapshot(job_id: str, job: dict, out_path: Path) -> None:
-    """Durably record the live job definition before the first cron edit.
+def restore_status(job_id: str, snap: dict, expect_ts: str | None = None) -> bool:
+    """Put the job's pre-bench run status back.
 
-    The in-memory snapshot alone is lost if this process is interrupted; the
-    next run would then treat an arm's model as the 'original'.
+    A benchmark fire is not a production run: leaving its error in
+    last_status/last_error makes `hermes cron doctor` report a healthy job as
+    failing until the next real fire. Hold the cron store's own jobs.json flock
+    and refuse to overwrite a job that has advanced since our run, so a genuine
+    fire's result is never hidden by a stale snapshot.
     """
-    path = out_path.with_name(out_path.stem + ".preedit.jsonl")
-    with path.open("a") as fh:
-        fh.write(json.dumps({"job_id": job_id, "job": job}, default=str) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+    lock_path = HOME / "cron/.jobs.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+") as lock:
+        try:
+            import fcntl  # POSIX; this cron store uses the same lock file
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        except ImportError:  # pragma: no cover - non-POSIX fallback
+            pass
+        try:
+            data = json.loads(JOBS.read_text())
+            for job in data["jobs"]:
+                if job["id"] == job_id:
+                    break
+            else:
+                return False
+            if expect_ts:
+                try:
+                    last_run = parse_ts(job.get("last_run_at", ""))
+                    own_run = parse_ts(expect_ts)
+                    if last_run > own_run + timedelta(seconds=10):
+                        return False  # a newer fire owns this status; leave it intact
+                except (TypeError, ValueError):
+                    pass  # unparsable stamps: fall through to the normal restore
+            for k in STATUS_KEYS:
+                job[k] = snap.get(k)
+            tmp = JOBS.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, indent=2) + "\n")
+            os.replace(tmp, JOBS)
+            return True
+        finally:
+            try:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            except ImportError:  # pragma: no cover
+                pass
 
 
 def apply_restore(job_id: str, snap: dict) -> list[str]:
@@ -146,7 +185,6 @@ def apply_restore(job_id: str, snap: dict) -> list[str]:
 def bench_one(job_id: str, arm: str, timeout_min: int, out_path: Path) -> dict:
     job = load_job(job_id)
     snap = snapshot(job)
-    save_preedit_snapshot(job_id, job, out_path)
     name = job.get("name")
     started_dt = datetime.now(timezone.utc)
     started_iso = started_dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -205,6 +243,19 @@ def bench_one(job_id: str, arm: str, timeout_min: int, out_path: Path) -> dict:
             rec["restore_rc"] = None
             rec["restored"] = False
             rec["restore_error"] = f"restore failed: {str(exc)[:300]}"
+        if rec["restored"]:
+            # Never restore status over a job whose config is still on an arm.
+            try:
+                rec["status_restored"] = restore_status(
+                    job_id, snap, expect_ts=rec.get("audit_ts"))
+                if not rec["status_restored"]:
+                    rec["status_restore_skipped"] = "newer job run; left its status intact"
+            except Exception as exc:  # never lose the benchmark row over cleanup
+                rec["status_restored"] = False
+                rec["status_restore_error"] = str(exc)[:300]
+        else:
+            rec["status_restored"] = False
+            rec["status_restore_skipped"] = "config restore failed; status left visible"
         rec["wall_s"] = round(time.time() - started, 1)
         with out_path.open("a") as fh:
             fh.write(json.dumps(rec, default=str) + "\n")
@@ -226,13 +277,14 @@ def main() -> int:
         ap.error(f"unknown --arms value(s): {', '.join(invalid)}; "
                  f"choose from {', '.join(ARMS)}")
     done: set[tuple[str, str]] = set()
-    if out_path.exists():  # resume: only cleanly restored pairs are safe to skip
+    if out_path.exists():  # resume: only fully restored pairs are safe to skip
         for line in out_path.read_text().splitlines():
             try:
                 r = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if r.get("edit_rc") == 0 and r.get("restored") is True:
+            if (r.get("edit_rc") == 0 and r.get("restored") is True
+                    and r.get("status_restored") is True):
                 done.add((r.get("job_id"), r.get("arm")))
     for jid in jobs:
         for arm in arms:
@@ -245,9 +297,10 @@ def main() -> int:
                   f"{rec.get('duration_ms')}ms tok={rec.get('prompt_tokens')}/{rec.get('completion_tokens')} "
                   f"silent={rec.get('silent')} restored={rec.get('restored')} -> {str(status)[:90]}",
                   flush=True)
-            if rec.get("restored") is not True:
-                print(f"aborting: {jid}/{arm} restore failed "
-                      f"({rec.get('restore_error')}); fix the live job before retrying", flush=True)
+            if rec.get("restored") is not True or rec.get("status_restored") is not True:
+                print(f"aborting: {jid}/{arm} cleanup incomplete "
+                      f"({rec.get('restore_error') or rec.get('status_restore_error') or rec.get('status_restore_skipped')}); "
+                      "fix the live job before retrying", flush=True)
                 return 1
     return 0
 
