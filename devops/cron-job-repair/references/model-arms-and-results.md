@@ -11,10 +11,9 @@ with delivery forced to `local`, harvested from `cron/usage_audit.jsonl`.
 
 ## Why prompt_tokens is the number that matters
 
-These jobs are input-dominated: the heavy jobs push 0.8M–3.7M prompt tokens and
-produce 5k–60k completion tokens (the lighter reminder/WaytoAGI runs below used
-66k–256k). Input price decides the bill; a reasoning-mandatory model quietly
-loses on output.
+These jobs are input-dominated: a single run pushes 0.8M–3.7M prompt tokens and
+produces 5k–60k completion tokens. Input price decides the bill; a
+reasoning-mandatory model quietly loses on output.
 
 ## Measured per job (duration, tokens, verdict)
 
