@@ -20,6 +20,8 @@ venv/
 
 # Runtime state (never commit)
 **/seen_listings.json
+**/seen_headlines.json
+**/seen_headlines.json.tmp
 **/benchmark_prices.json
 **/benchmark_price.json
 **/shown_papers.json
