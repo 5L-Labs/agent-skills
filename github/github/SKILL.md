@@ -260,7 +260,11 @@ Pitfalls:
   comments. Always read threads from `pulls/NUMBER/comments`.
 - Review-bot comments (e.g. `cubic-dev-ai`) arrive as file-level comments with
   `line: null` and `in_reply_to_id: null`. Reply with the `/replies` endpoint, not a
-  second top-level comment, or the thread will not be marked resolved.
+  second top-level comment, so the reply actually lands in the thread.
+- Replying does **not** resolve a thread. Resolution is a separate action: get the
+  thread node id from the `reviewThreads` GraphQL connection and call the
+  `resolveReviewThread` mutation, e.g.
+  `gh api graphql -f query='mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}' -f id="$THREAD_ID"`.
 - Comment bodies contain backticks, quotes and tables. Write the JSON payload to a
   file and pass `--input payload.json`; `-f body="..."` gets mangled by the shell.
 - Push the fix first and quote the new head SHA in each reply, so "Fixed in <sha>"
