@@ -2,7 +2,8 @@
 """Batch-translate WaytoAGI flat JSON to English via an OpenAI-compatible endpoint.
 
 Reads `waytoagi update-log --flatten` JSON on stdin, batch-translates every Chinese
-`title` and `summary` through a local OpenAI-compatible server (default qwen3.8),
+`title` and `summary` through a local OpenAI-compatible server (default
+qwen3.8-27b-instruct-mtp-d3),
 and writes the same document to stdout with `title_en` / `summary_en` siblings.
 
 Batching (chunks of 50) makes this ~50x faster than per-string calls. Fully
@@ -10,11 +11,11 @@ deterministic with a filesystem translation cache, so re-runs over stable input
 are near-instant and cheap.
 
 Usage:
-    waytoagi update-log --flatten | python3 scripts/waytoagi_translate.py > out_en.json
+    waytoagi update-log --flatten | python3 scripts/waytoagi/waytoagi_translate.py > out_en.json
 
 Env:
     WAYTOAGI_TRANSLATE_HOST  default http://192.168.100.10:11434
-    WAYTOAGI_TRANSLATE_MODEL default qwen3.8
+    WAYTOAGI_TRANSLATE_MODEL default qwen3.8-27b-instruct-mtp-d3
     WAYTOAGI_TRANSLATE_CACHE default $XDG_CACHE_HOME/waytoagi-translate (disable: --no-cache)
 """
 from __future__ import annotations
@@ -75,6 +76,15 @@ def _cache_put(cache: Path, text: str, host: str, model: str, en: str) -> None:
     tmp.replace(p)
 
 
+def _cache_put_safe(cache: Path, text: str, host: str, model: str, en: str) -> None:
+    """A cache write is best-effort: never turn a successful translation into a retry."""
+    try:
+        _cache_put(cache, text, host, model, en)
+    except OSError as e:
+        print(f"[warn] cache write failed ({type(e).__name__}: {e}); translation kept",
+              file=sys.stderr)
+
+
 def _needs_translation(s: str) -> bool:
     return bool(s) and bool(_ZH_RE.search(s))
 
@@ -123,7 +133,7 @@ def _translate_batch(host: str, model: str, texts: list[tuple[int, str]], use_ca
                     if i in parsed and parsed[i]:
                         out[i] = parsed[i]
                         if use_cache:
-                            _cache_put(cache, _t, host, model, parsed[i])
+                            _cache_put_safe(cache, _t, host, model, parsed[i])
                 ok = True
                 break
             except Exception as e:
@@ -136,7 +146,7 @@ def _translate_batch(host: str, model: str, texts: list[tuple[int, str]], use_ca
                     en = _post(host, model, [f"[0] {t}"], timeout=60)
                     out[i] = _parse_batch(en, {0})[0]
                     if use_cache:
-                        _cache_put(cache, t, host, model, out[i])
+                        _cache_put_safe(cache, t, host, model, out[i])
                 except Exception as e2:
                     print(f"[warn] per-item {i} failed: {e2}", file=sys.stderr)
     if any(i not in out for i, _ in todo):

@@ -28,7 +28,22 @@ from pathlib import Path
 
 from waytoagi_translate import _needs_translation
 
-WTR = os.environ.get("WAYTOAGI_READER_DIR") or str(Path(__file__).resolve().parents[1])
+def _reader_root() -> Path:
+    """Resolve the reader deployment that owns `waytoagi_reader`."""
+    override = os.environ.get("WAYTOAGI_READER_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
+    here = Path(__file__).resolve()
+    for root in (here.parents[1],  # reader skill's own scripts/ dir
+                 here.parents[2] / "media" / "waytoagi-reader",  # repo copy
+                 Path("/opt/data/repos/agent-skills/media/waytoagi-reader")):
+        if (root / "src" / "waytoagi_reader" / "bootstrap.py").is_file():
+            return root.resolve()
+    # Preserve the documented fallback, but fail loudly in main() if it is wrong.
+    return here.parents[1]
+
+
+WTR = str(_reader_root())
 # Sibling helper scripts (translate/content) live in the SAME directory as this
 # pipeline — in the consumption skill dir (/opt/data/skills/.../scripts/), NOT
 # under the repo's scripts/ dir. Resolve them relative to this file so the
@@ -37,8 +52,8 @@ SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 # The waytoagi_reader package lives at <waytoagi-reader dir>/src. The cron venv
 # (/opt/hermes/.venv) does NOT have it installed (only the system python does),
 # so we must put the reader src on PYTHONPATH for whichever interpreter runs us.
-# The reader dir is the parent of scripts/; its src/ sits beside scripts/.
-READER_SRC = os.path.join(os.environ.get("WAYTOAGI_READER_DIR") or os.path.dirname(SCRIPTS), "src")
+# src/ sits beside scripts/ inside the reader deployment.
+READER_SRC = os.path.join(WTR, "src")
 PY = sys.executable  # inherit the interpreter that launched us (cron venv, etc.)
 # Merge env so subprocesses can import waytoagi_reader from the consumption copy.
 SUBENV = dict(os.environ)
@@ -82,6 +97,10 @@ def main(argv=None) -> int:
         return 2
     scope = args[0]
     out_path, trans_extra = OUT[scope]
+    if not (Path(WTR) / "src" / "waytoagi_reader" / "bootstrap.py").is_file():
+        print(f"[err] waytoagi_reader not found under {WTR}; set WAYTOAGI_READER_DIR "
+              "to the reader deployment root", file=sys.stderr)
+        return 1
     t0 = time.time()
 
     # 1. fetch flat
@@ -153,13 +172,17 @@ def main(argv=None) -> int:
             capped = 0
             limited = scope == "weekly" and WEEKLY_CONTENT_LIMIT > 0
             for source, item in zip(translated["items"], enriched["items"]):
-                if any(item.get(key) != value for key, value in source.items() if key not in ("content_zh", "content_en")):
+                # Bodies and skip markers are added by the content stage; they
+                # are not source mutations.
+                ignored = ("content_zh", "content_en", "content_error")
+                if any(item.get(key) != value for key, value in source.items() if key not in ignored):
                     raise ValueError("Content stage changed source item")
                 if not source.get("url"):
                     continue
                 if item.get("content_error"):
-                    # Per-article fetch/render failure. The content stage degrades
-                    # instead of dying; the item falls back to title_en/summary_en.
+                    # Per-article failure or an intentional beyond-cap skip.
+                    if "beyond the " in item["content_error"]:
+                        capped += 1
                     print(f"[warn] {scope}: no body for {source['url']}: {item['content_error']}", file=sys.stderr)
                     continue
                 for field in ("content_zh", "content_en"):

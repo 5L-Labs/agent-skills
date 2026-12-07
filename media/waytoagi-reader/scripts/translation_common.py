@@ -1,5 +1,6 @@
 """OpenAI-compatible transport shared by the two standalone translators."""
 import json
+import urllib.error
 import urllib.request
 
 
@@ -21,8 +22,17 @@ def post_translation(host, model, prompt, lines, timeout, max_tokens):
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = json.loads(resp.read())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        # Keep the server's explanation (bad model, oversized request, ...):
+        # the status line alone hides why a translation was rejected.
+        detail = exc.read(500).decode("utf-8", errors="replace").strip()
+        message = f"Translation HTTP {exc.code}: {exc.reason}"
+        if detail:
+            message += f": {detail}"
+        raise ValueError(message) from exc
     choices = body.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         raise ValueError("Translation response has no usable choice")
