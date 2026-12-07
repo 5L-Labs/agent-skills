@@ -66,22 +66,28 @@ scripts are.
 
 ## 3. Repair rules
 
-- **Snapshot first:** `cp cron/jobs.json cron/jobs.json.bak-$(date +%s)` —
+- **Snapshot first:** `cp /opt/data/cron/jobs.json /opt/data/cron/jobs.json.bak-$(date +%s)` —
   `hermes cron edit` writes in place and you will be restoring more than once.
 - **Verify the replacement model answers before pinning it:** a 4-token
   `chat/completions` call against the provider. A pin to a nonexistent model
   fails silently until the next scheduled fire.
 - **Verify a repaired job by running it, never by reading the file:**
   `hermes cron edit <id> --deliver local --failure-deliver local` →
-  `hermes cron run <id>` → confirm a **new** row in `usage_audit.jsonl`
-  (`error: null`, sane `duration_ms`) → restore the real delivery target.
-  `local` delivery means verification never posts to Signal/Discord.
+  `hermes cron run <id>` → confirm a **new** row in `usage_audit.jsonl` with
+  `error: null`, `response_silent: false` and the expected output size (the job's
+  usual digest size, or a verified empty period) → restore the real delivery
+  target. `local` delivery suppresses the cron adapter's channels; it does **not**
+  sandbox the job's tools or scripts, so run only a no-send fixture or confirm the
+  job has no external-send side effects before firing it.
 - **Check `response_silent` and the output size, not just the exit code.** A model
   swap can turn a job into a silent no-op: a cheap model read a prompt that says
   "respond `[SILENT]` if there is nothing to report", skipped the work, and finished
   `ok` in 30s using a twentieth of the usual tokens with `response_silent: true`.
-  Exit status said success; nothing was delivered. A job that normally produces a
-  large digest is only fixed when it produces a large digest again.
+  Exit status said success; nothing was delivered. Treat size as an anomaly signal,
+  not a hard pass criterion — a same-sized file can still be garbage, and a
+  legitimately empty period must not be rejected. Read the delivered text: a job
+  that normally produces a large digest is only fixed when that digest is back,
+  unless the data source is verified empty.
 - `hermes cron run` may exit non-zero while still having fired — the audit row is
   the truth, not the exit code. Wait on the log, not the command.
 - Model cold-load on a local box can add minutes to a run; a run that looks

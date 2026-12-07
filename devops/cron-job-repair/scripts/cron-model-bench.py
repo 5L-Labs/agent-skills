@@ -41,8 +41,11 @@ ARMS: dict[str, dict[str, list[str]]] = {
     "inkling": {"edit": ["--model", "inkling-mini", "--provider", "ollama-qwen3.6:27b", "--pin"]},
     # cheaper hosted candidates (prices are USD per million tokens, from the live
     # /v1/models pricing block; ":batch" variants bill at a discount)
+    # NOTE: v41batch 404s on real cron fires on this account — expected to fail;
+    # it stays only as a documented negative control.
     "v41batch": {"edit": ["--model", "deepseek/deepseek-v4.1-flash:batch", "--provider", "nous", "--pin"]},
     "qwen37f": {"edit": ["--model", "qwen/qwen3.7-flash", "--provider", "nous", "--pin"]},
+    # moving alias: pin the resolved model id before recording reproducible results
     "glmflash": {"edit": ["--model", "~z-ai/glm-flash-latest", "--provider", "nous", "--pin"]},
     "oss120b": {"edit": ["--model", "openai/gpt-oss-120b:batch", "--provider", "nous", "--pin"]},
     "hy4flash": {"edit": ["--model", "tencent/hy4-flash", "--provider", "nous", "--pin"]},
@@ -74,12 +77,24 @@ def audit_rows() -> list[dict]:
     return rows
 
 
-def wait_for_audit(job_id: str, after_ts: str, timeout_s: int) -> dict | None:
-    """Poll for an audit row for this job newer than after_ts (ISO string compare)."""
+def parse_ts(value: str) -> datetime:
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+def wait_for_audit(job_id: str, after: datetime, timeout_s: int) -> dict | None:
+    """Poll for an audit row for this job newer than the precise run boundary.
+
+    Second-resolution strings let a same-second scheduled fire masquerade as the
+    benchmark's own run; compare parsed timestamps against a millisecond boundary.
+    """
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         for row in reversed(audit_rows()):
-            if row.get("job_id") == job_id and str(row.get("ts", "")) > after_ts:
+            try:
+                ts = parse_ts(row.get("ts", ""))
+            except (TypeError, ValueError):
+                continue
+            if ts > after and row.get("job_id") == job_id:
                 return row
         time.sleep(10)
     return None
@@ -98,7 +113,20 @@ def newest_output(job_id: str, after: float) -> str | None:
 
 
 def snapshot(job: dict) -> dict:
-    return {k: job.get(k) for k in ("model", "provider", "deliver", "failure_deliver", "model_snapshot", "provider_snapshot")}
+    return {k: job.get(k) for k in ("model", "provider", "deliver", "failure_deliver")}
+
+
+def save_preedit_snapshot(job_id: str, job: dict, out_path: Path) -> None:
+    """Durably record the live job definition before the first cron edit.
+
+    The in-memory snapshot alone is lost if this process is interrupted; the
+    next run would then treat an arm's model as the 'original'.
+    """
+    path = out_path.with_name(out_path.stem + ".preedit.jsonl")
+    with path.open("a") as fh:
+        fh.write(json.dumps({"job_id": job_id, "job": job}, default=str) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def apply_restore(job_id: str, snap: dict) -> list[str]:
@@ -109,17 +137,20 @@ def apply_restore(job_id: str, snap: dict) -> list[str]:
         cmd += ["--model", snap["model"], "--pin"]
     else:
         cmd += ["--unpin"]
-    if snap.get("provider"):
-        cmd += ["--provider", snap["provider"]]
+    # Always send --provider, including an empty string: --pin with an explicit
+    # model does not clear a provider left behind by the arm.
+    cmd += ["--provider", snap.get("provider") or ""]
     return cmd
 
 
 def bench_one(job_id: str, arm: str, timeout_min: int, out_path: Path) -> dict:
     job = load_job(job_id)
     snap = snapshot(job)
+    save_preedit_snapshot(job_id, job, out_path)
     name = job.get("name")
-    started_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-    started = time.time()
+    started_dt = datetime.now(timezone.utc)
+    started_iso = started_dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    started = started_dt.timestamp()
     rec: dict = {
         "job_id": job_id, "job": name, "arm": arm, "schedule": job.get("schedule_display"),
         "started": started_iso, "restored": False,
@@ -138,10 +169,10 @@ def bench_one(job_id: str, arm: str, timeout_min: int, out_path: Path) -> dict:
         rec["run_rc"] = rc
         rec["run_out"] = out[-200:]
         # 3. wait for the audit row (scheduler tick + model latency + model load)
-        row = wait_for_audit(job_id, started_iso, timeout_min * 60)
+        row = wait_for_audit(job_id, started_dt, timeout_min * 60)
         if row is None:
             # give a straggler a little longer before cancelling
-            row = wait_for_audit(job_id, started_iso, 180)
+            row = wait_for_audit(job_id, started_dt, 180)
         if row is None:
             run([HERMES, "cron", "cancel", job_id], timeout=60)
             rec["error"] = f"no audit row within {timeout_min} min (cancelled)"
@@ -164,11 +195,16 @@ def bench_one(job_id: str, arm: str, timeout_min: int, out_path: Path) -> dict:
     except subprocess.TimeoutExpired:
         rec["error"] = "bench step timed out"
     finally:
-        rc, out = run(apply_restore(job_id, snap), timeout=120)
-        rec["restore_rc"] = rc
-        rec["restored"] = rc == 0
-        if rc != 0:
-            rec["restore_error"] = out[-300:]
+        try:
+            rc, out = run(apply_restore(job_id, snap), timeout=120)
+            rec["restore_rc"] = rc
+            rec["restored"] = rc == 0
+            if rc != 0:
+                rec["restore_error"] = out[-300:]
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            rec["restore_rc"] = None
+            rec["restored"] = False
+            rec["restore_error"] = f"restore failed: {str(exc)[:300]}"
         rec["wall_s"] = round(time.time() - started, 1)
         with out_path.open("a") as fh:
             fh.write(json.dumps(rec, default=str) + "\n")
@@ -186,14 +222,18 @@ def main() -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     jobs = [j.strip() for j in args.jobs.split(",") if j.strip()]
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
+    if invalid := [a for a in arms if a not in ARMS]:
+        ap.error(f"unknown --arms value(s): {', '.join(invalid)}; "
+                 f"choose from {', '.join(ARMS)}")
     done: set[tuple[str, str]] = set()
-    if out_path.exists():  # resume: never re-run a (job, arm) pair already captured
+    if out_path.exists():  # resume: only cleanly restored pairs are safe to skip
         for line in out_path.read_text().splitlines():
             try:
                 r = json.loads(line)
-                done.add((r.get("job_id"), r.get("arm")))
             except json.JSONDecodeError:
-                pass
+                continue
+            if r.get("edit_rc") == 0 and r.get("restored") is True:
+                done.add((r.get("job_id"), r.get("arm")))
     for jid in jobs:
         for arm in arms:
             if (jid, arm) in done:
@@ -205,6 +245,10 @@ def main() -> int:
                   f"{rec.get('duration_ms')}ms tok={rec.get('prompt_tokens')}/{rec.get('completion_tokens')} "
                   f"silent={rec.get('silent')} restored={rec.get('restored')} -> {str(status)[:90]}",
                   flush=True)
+            if rec.get("restored") is not True:
+                print(f"aborting: {jid}/{arm} restore failed "
+                      f"({rec.get('restore_error')}); fix the live job before retrying", flush=True)
+                return 1
     return 0
 
 
