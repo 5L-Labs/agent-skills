@@ -25,7 +25,7 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HOME = Path("/opt/data")
@@ -76,12 +76,24 @@ def audit_rows() -> list[dict]:
     return rows
 
 
-def wait_for_audit(job_id: str, after_ts: str, timeout_s: int) -> dict | None:
-    """Poll for an audit row for this job newer than after_ts (ISO string compare)."""
+def parse_ts(value: str) -> datetime:
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+def wait_for_audit(job_id: str, after: datetime, timeout_s: int) -> dict | None:
+    """Poll for an audit row for this job newer than the precise run boundary.
+
+    Second-resolution strings let a same-second scheduled fire masquerade as the
+    benchmark's own run; compare parsed timestamps against a millisecond boundary.
+    """
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         for row in reversed(audit_rows()):
-            if row.get("job_id") == job_id and str(row.get("ts", "")) > after_ts:
+            try:
+                ts = parse_ts(row.get("ts", ""))
+            except (TypeError, ValueError):
+                continue
+            if ts > after and row.get("job_id") == job_id:
                 return row
         time.sleep(10)
     return None
@@ -100,33 +112,60 @@ def newest_output(job_id: str, after: float) -> str | None:
 
 
 STATUS_KEYS = ("last_run_at", "last_status", "last_error", "last_delivery_error",
-               "last_delivery_unverified", "last_fire_error", "failure_streak")
+               "last_delivery_unverified", "last_delivery_queued",
+               "last_delivery_reached_none", "last_fire_error", "last_failure",
+               "failure_streak")
 
 
 def snapshot(job: dict) -> dict:
-    keys = ("model", "provider", "deliver", "failure_deliver", "model_snapshot",
-            "provider_snapshot", *STATUS_KEYS)
+    keys = ("model", "provider", "deliver", "failure_deliver", *STATUS_KEYS)
     return {k: job.get(k) for k in keys}
 
 
-def restore_status(job_id: str, snap: dict) -> None:
+def restore_status(job_id: str, snap: dict, expect_ts: str | None = None) -> bool:
     """Put the job's pre-bench run status back.
 
     A benchmark fire is not a production run: leaving its error in
     last_status/last_error makes `hermes cron doctor` report a healthy job as
-    failing until the next real fire.
+    failing until the next real fire. Hold the cron store's own jobs.json flock
+    and refuse to overwrite a job that has advanced since our run, so a genuine
+    fire's result is never hidden by a stale snapshot.
     """
-    data = json.loads(JOBS.read_text())
-    for job in data["jobs"]:
-        if job["id"] == job_id:
+    lock_path = HOME / "cron/.jobs.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+") as lock:
+        try:
+            import fcntl  # POSIX; this cron store uses the same lock file
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        except ImportError:  # pragma: no cover - non-POSIX fallback
+            pass
+        try:
+            data = json.loads(JOBS.read_text())
+            for job in data["jobs"]:
+                if job["id"] == job_id:
+                    break
+            else:
+                return False
+            if expect_ts:
+                try:
+                    last_run = parse_ts(job.get("last_run_at", ""))
+                    own_run = parse_ts(expect_ts)
+                    if last_run > own_run + timedelta(seconds=10):
+                        return False  # a newer fire owns this status; leave it intact
+                except (TypeError, ValueError):
+                    pass  # unparsable stamps: fall through to the normal restore
             for k in STATUS_KEYS:
                 job[k] = snap.get(k)
-            break
-    else:
-        return
-    tmp = JOBS.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n")
-    os.replace(tmp, JOBS)
+            tmp = JOBS.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, indent=2) + "\n")
+            os.replace(tmp, JOBS)
+            return True
+        finally:
+            try:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            except ImportError:  # pragma: no cover
+                pass
 
 
 def apply_restore(job_id: str, snap: dict) -> list[str]:
@@ -137,8 +176,9 @@ def apply_restore(job_id: str, snap: dict) -> list[str]:
         cmd += ["--model", snap["model"], "--pin"]
     else:
         cmd += ["--unpin"]
-    if snap.get("provider"):
-        cmd += ["--provider", snap["provider"]]
+    # Always send --provider, including an empty string: --pin with an explicit
+    # model does not clear a provider left behind by the arm.
+    cmd += ["--provider", snap.get("provider") or ""]
     return cmd
 
 
@@ -146,8 +186,9 @@ def bench_one(job_id: str, arm: str, timeout_min: int, out_path: Path) -> dict:
     job = load_job(job_id)
     snap = snapshot(job)
     name = job.get("name")
-    started_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-    started = time.time()
+    started_dt = datetime.now(timezone.utc)
+    started_iso = started_dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    started = started_dt.timestamp()
     rec: dict = {
         "job_id": job_id, "job": name, "arm": arm, "schedule": job.get("schedule_display"),
         "started": started_iso, "restored": False,
@@ -166,10 +207,10 @@ def bench_one(job_id: str, arm: str, timeout_min: int, out_path: Path) -> dict:
         rec["run_rc"] = rc
         rec["run_out"] = out[-200:]
         # 3. wait for the audit row (scheduler tick + model latency + model load)
-        row = wait_for_audit(job_id, started_iso, timeout_min * 60)
+        row = wait_for_audit(job_id, started_dt, timeout_min * 60)
         if row is None:
             # give a straggler a little longer before cancelling
-            row = wait_for_audit(job_id, started_iso, 180)
+            row = wait_for_audit(job_id, started_dt, 180)
         if row is None:
             run([HERMES, "cron", "cancel", job_id], timeout=60)
             rec["error"] = f"no audit row within {timeout_min} min (cancelled)"
@@ -192,17 +233,29 @@ def bench_one(job_id: str, arm: str, timeout_min: int, out_path: Path) -> dict:
     except subprocess.TimeoutExpired:
         rec["error"] = "bench step timed out"
     finally:
-        rc, out = run(apply_restore(job_id, snap), timeout=120)
-        rec["restore_rc"] = rc
-        rec["restored"] = rc == 0
-        if rc != 0:
-            rec["restore_error"] = out[-300:]
         try:
-            restore_status(job_id, snap)
-            rec["status_restored"] = True
-        except Exception as exc:  # never lose the benchmark row over cleanup
+            rc, out = run(apply_restore(job_id, snap), timeout=120)
+            rec["restore_rc"] = rc
+            rec["restored"] = rc == 0
+            if rc != 0:
+                rec["restore_error"] = out[-300:]
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            rec["restore_rc"] = None
+            rec["restored"] = False
+            rec["restore_error"] = f"restore failed: {str(exc)[:300]}"
+        if rec["restored"]:
+            # Never restore status over a job whose config is still on an arm.
+            try:
+                rec["status_restored"] = restore_status(
+                    job_id, snap, expect_ts=rec.get("audit_ts"))
+                if not rec["status_restored"]:
+                    rec["status_restore_skipped"] = "newer job run; left its status intact"
+            except Exception as exc:  # never lose the benchmark row over cleanup
+                rec["status_restored"] = False
+                rec["status_restore_error"] = str(exc)[:300]
+        else:
             rec["status_restored"] = False
-            rec["status_restore_error"] = str(exc)[:300]
+            rec["status_restore_skipped"] = "config restore failed; status left visible"
         rec["wall_s"] = round(time.time() - started, 1)
         with out_path.open("a") as fh:
             fh.write(json.dumps(rec, default=str) + "\n")
@@ -220,14 +273,19 @@ def main() -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     jobs = [j.strip() for j in args.jobs.split(",") if j.strip()]
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
+    if invalid := [a for a in arms if a not in ARMS]:
+        ap.error(f"unknown --arms value(s): {', '.join(invalid)}; "
+                 f"choose from {', '.join(ARMS)}")
     done: set[tuple[str, str]] = set()
-    if out_path.exists():  # resume: never re-run a (job, arm) pair already captured
+    if out_path.exists():  # resume: only fully restored pairs are safe to skip
         for line in out_path.read_text().splitlines():
             try:
                 r = json.loads(line)
-                done.add((r.get("job_id"), r.get("arm")))
             except json.JSONDecodeError:
-                pass
+                continue
+            if (r.get("edit_rc") == 0 and r.get("restored") is True
+                    and r.get("status_restored") is True):
+                done.add((r.get("job_id"), r.get("arm")))
     for jid in jobs:
         for arm in arms:
             if (jid, arm) in done:
@@ -239,6 +297,11 @@ def main() -> int:
                   f"{rec.get('duration_ms')}ms tok={rec.get('prompt_tokens')}/{rec.get('completion_tokens')} "
                   f"silent={rec.get('silent')} restored={rec.get('restored')} -> {str(status)[:90]}",
                   flush=True)
+            if rec.get("restored") is not True or rec.get("status_restored") is not True:
+                print(f"aborting: {jid}/{arm} cleanup incomplete "
+                      f"({rec.get('restore_error') or rec.get('status_restore_error') or rec.get('status_restore_skipped')}); "
+                      "fix the live job before retrying", flush=True)
+                return 1
     return 0
 
 

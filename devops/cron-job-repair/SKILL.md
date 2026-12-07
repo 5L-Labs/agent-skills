@@ -39,7 +39,7 @@ scripts are.
 - `/opt/data/cron/{executions,deliveries}.db` — durable attempt + delivery rows.
 - `hermes cron runs <job_id>` — last attempts with their error text.
 
-## 2. Classify (the six real causes)
+## 2. Classify (the seven real causes)
 
 1. **Pin retired / out of credits** — `HTTP 404 … requires available credits`,
    `model not found`. Fix: `hermes cron edit <id> --unpin` (rides
@@ -74,7 +74,7 @@ scripts are.
 
 ## 3. Repair rules
 
-- **Snapshot first:** `cp cron/jobs.json cron/jobs.json.bak-$(date +%s)` —
+- **Snapshot first:** `cp /opt/data/cron/jobs.json /opt/data/cron/jobs.json.bak-$(date +%s)` —
   `hermes cron edit` writes in place and you will be restoring more than once.
 - **Verify the replacement model answers before pinning it:** a 4-token
   `chat/completions` call against the provider. A pin to a nonexistent model
