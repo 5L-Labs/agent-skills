@@ -76,6 +76,12 @@ FIXTURES = {
     "socket-demo": skill(
         "# Socket\n\n```python\nimport socket\n"
         "s = socket.create_connection((\"whois.iana.org\", 43))\n```\n"),
+
+    # curl at a destination computed at runtime: the target is open even though
+    # no literal user-supplied URL appears in the text
+    "dynamic-url-demo": skill(
+        "# Dynamic\n\nUse `terminal` to call the endpoint the user names.\n\n"
+        "```bash\nTARGET=$(cat endpoint.txt)\ncurl -sS \"$URL\"\n```\n"),
 }
 
 
@@ -131,6 +137,12 @@ class GeneratorFixtureTest(unittest.TestCase):
         manifest, _ = self.scan("narrow-demo")
         self.assertEqual(manifest["shape"], "narrow")
         self.assertEqual(self.reach(manifest, "terminal"), "narrow")
+
+    def test_dynamic_curl_target_is_wide(self):
+        manifest, _ = self.scan("dynamic-url-demo")
+        self.assertEqual(
+            self.reach(manifest, "terminal"), "wide",
+            "curl \"$URL\" resolves at runtime, so terminal reach must be wide")
 
     def test_medium_skill_is_medium(self):
         manifest, _ = self.scan("medium-demo")

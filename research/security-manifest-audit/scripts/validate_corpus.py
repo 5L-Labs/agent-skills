@@ -46,7 +46,12 @@ except ImportError:  # pragma: no cover
     jsonschema = None
 
 STAGE_CAPS = {"static": 0.5, "+review": 0.6, "+dynamic": 0.75, "+eval-backtest": 1.0}
+INPUT_KEYS = ("files_scanned", "files_skipped", "hosts_runtime", "hosts_setup",
+              "tools", "review", "dynamic", "backtest")
+SHAPE_RANK = {"narrow": 0, "medium": 1, "wide": 2}
 NEVER_TOOLS = {"file", "skills", "skill", "web", "browser", "process", "sandbox"}
+# userinfo, query string or fragment must never reach a stored host
+URL_COMPONENT_RE = re.compile(r"[?@#]")
 SECRET_RES = [
     re.compile(r"(?<![\w-])sk-[A-Za-z0-9]{20,}"),
     re.compile(r"sk-ant-[A-Za-z0-9_\-]{20,}"),
@@ -109,6 +114,16 @@ def validate(corpus, schema_path, repo):
         validator = jsonschema.Draft202012Validator(schema)
     expected_commit = git_commit(repo) if repo else None
 
+    # A missing prerequisite must fail the run, not silently skip a check.
+    if not manifests:
+        failures.append((corpus, "coverage", "no manifest.yaml found under this corpus path"))
+    if not schema_path or not os.path.isfile(schema_path):
+        failures.append((corpus, "schema", f"schema not found at {schema_path}"))
+    elif not jsonschema:
+        failures.append((corpus, "schema", "jsonschema is not importable; cannot validate"))
+    if repo and not expected_commit:
+        failures.append((repo, "commit", "could not read git rev-parse HEAD from --repo"))
+
     covered = set()
     for m in manifests:
         rel = os.path.relpath(os.path.dirname(m), corpus)
@@ -153,11 +168,34 @@ def validate(corpus, schema_path, repo):
                 except (TypeError, ValueError):
                     failures.append((rel, "stage", "confidence is not a number"))
                 else:
-                    if conf > STAGE_CAPS[method]:
+                    # negated <= so a NaN confidence fails instead of bypassing
+                    if not (conf <= STAGE_CAPS[method]):
                         failures.append((rel, "stage",
                                          f"confidence {conf} exceeds cap {STAGE_CAPS[method]} for method {method}"))
         if not prov.get("inputs"):
             failures.append((rel, "inputs", "provenance.inputs missing (score not recomputable)"))
+        else:
+            # each stage must carry the inputs that stage is derived from
+            need = {"+review": "review", "+dynamic": "dynamic",
+                    "+eval-backtest": "backtest"}.get(method)
+            if need and not prov["inputs"].get(need):
+                failures.append((rel, "inputs",
+                                 f"method {method} declared but inputs.{need} is empty"))
+            missing_inputs = [k for k in INPUT_KEYS if k not in prov["inputs"]]
+            if missing_inputs:
+                failures.append((rel, "inputs",
+                                 f"provenance.inputs lacks {sorted(missing_inputs)}"))
+
+        # shape and escalation levels may never exceed the proven ceiling
+        ceiling = data.get("ceiling")
+        if ceiling is not None:
+            if SHAPE_RANK.get(data.get("shape"), 0) > SHAPE_RANK.get(ceiling, 0):
+                failures.append((rel, "ceiling",
+                                 f"shape {data.get('shape')!r} is wider than ceiling {ceiling!r}"))
+            for esc in data.get("escalations") or []:
+                if SHAPE_RANK.get(esc.get("to"), 0) > SHAPE_RANK.get(ceiling, 0):
+                    failures.append((rel, "ceiling",
+                                     f"escalation to {esc.get('to')!r} exceeds ceiling {ceiling!r}"))
 
         # the ceiling is what the enforcer proves; a Stage-1 draft must not claim one
         if method == "static" and data.get("ceiling") is not None:
@@ -186,6 +224,18 @@ def validate(corpus, schema_path, repo):
         overlap = (set(rt) & set(st)) | (set(rt) & set(ar)) | (set(st) & set(ar))
         if overlap:
             failures.append((rel, "hosts", f"host in more than one list: {sorted(overlap)}"))
+        bad_host = [h for h in rt + st + ar if h and URL_COMPONENT_RE.search(h)]
+        if bad_host:
+            failures.append((rel, "hosts",
+                             f"host carries userinfo, query or fragment: {sorted(set(bad_host))}"))
+        if evidence is not None:
+            ev_hosts = [h.get("host") for h in evidence.get("hosts_found") or []]
+            ev_hosts += list(evidence.get("setup_hosts") or []) + \
+                list(evidence.get("artifact_hosts") or [])
+            bad_ev = [h for h in ev_hosts if h and URL_COMPONENT_RE.search(h)]
+            if bad_ev:
+                failures.append((rel, "hosts",
+                                 f"evidence host carries userinfo, query or fragment: {sorted(set(bad_ev))}"))
 
         try:
             blob = open(m, encoding="utf-8").read()
@@ -231,10 +281,18 @@ def distribution(manifests, corpus):
         "actions": collections.Counter(),
         "confidence": collections.Counter(),
         "method": collections.Counter(),
+        "unparseable": 0,
     }
     for m in manifests:
         rel = os.path.relpath(os.path.dirname(m), corpus)
-        data = yaml.safe_load(open(m, encoding="utf-8")) or {}
+        try:
+            data = yaml.safe_load(open(m, encoding="utf-8"))
+        except Exception:
+            d["unparseable"] += 1
+            continue
+        if not isinstance(data, dict):
+            d["unparseable"] += 1
+            continue
         shape = data.get("shape")
         d["shape"][shape] += 1
         parts = rel.split(os.sep)
@@ -280,7 +338,11 @@ def distribution(manifests, corpus):
         for a in data.get("actions") or []:
             d["actions"][a.get("class")] += 1
         prov = data.get("provenance") or {}
-        d["confidence"][round(float(prov.get("confidence", 0)), 2)] += 1
+        try:
+            conf = round(float(prov.get("confidence")), 2)
+        except (TypeError, ValueError):
+            conf = "invalid"
+        d["confidence"][conf] += 1
         d["method"][prov.get("method")] += 1
     return d
 
@@ -337,7 +399,10 @@ def render_report(d, commit=None):
     out.append("")
     out.append("## Provenance")
     out.append("- method: " + ", ".join(f"{k}={v}" for k, v in d["method"].most_common()))
-    out.append("- confidence: " + ", ".join(f"{k}={v}" for k, v in sorted(d["confidence"].items())))
+    out.append("- confidence: " + ", ".join(
+        f"{k}={v}" for k, v in sorted(d["confidence"].items(), key=lambda kv: str(kv[0]))))
+    if d.get("unparseable"):
+        out.append(f"- unparseable manifests: {d['unparseable']}")
     out.append("")
     return "\n".join(out)
 
@@ -358,7 +423,14 @@ def main(argv=None):
     commit = None
     sample = manifests[0] if manifests else None
     if sample:
-        commit = (yaml.safe_load(open(sample, encoding="utf-8")) or {}).get("commit")
+        try:
+            commit = (yaml.safe_load(open(sample, encoding="utf-8")) or {}).get("commit")
+        except Exception:
+            # An unparseable sample is already recorded as a yaml failure by
+            # validate(); reading its commit must not crash the run before the
+            # report is written, or the operator sees a traceback instead of
+            # the finding.
+            commit = None
 
     result = {
         "result": "fail" if failures else "pass",
@@ -367,14 +439,18 @@ def main(argv=None):
         "skills": len(manifests),
         "schema": schema_path if os.path.isfile(schema_path) else None,
         "jsonschema_available": bool(jsonschema),
-        "checks": ["coverage", "yaml", "json", "schema", "stage", "inputs",
-                   "ceiling", "commit", "secrets", "tools", "hosts", "duplicates"],
+        "checks": ["prerequisites", "coverage", "yaml", "json", "schema", "stage",
+                   "inputs", "ceiling", "commit", "secrets", "tools", "hosts",
+                   "duplicates"],
         "failures": [{"skill": s, "check": c, "detail": d} for s, c, d in failures],
         "failure_count": len(failures),
         "shape": dict(dist["shape"]),
         "method": {k: v for k, v in dist["method"].items()},
     }
-    print(json.dumps(result, indent=2)[:4000])
+    printable = dict(result)
+    printable["failures"] = [dict(f, detail=(f["detail"] or "")[:200])
+                             for f in result["failures"]]
+    print(json.dumps(printable, indent=2))
     if args.json_out:
         with open(args.json_out, "w", encoding="utf-8") as fh:
             json.dump(result, fh, indent=2)

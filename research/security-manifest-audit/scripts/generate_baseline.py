@@ -260,6 +260,14 @@ USER_URL_RE = re.compile(
     r"user[-\s](?:supplied|provided|specified)\s+url|arbitrary\s+url|<url>|"
     r"\bURL\s+argument|--url\b|input\s+url|given\s+url|target\s+url",
     re.I)
+# A curl/wget target that is computed at runtime is just as open as one the user
+# types: `curl "$URL"`, `curl ${TARGET}`, `curl $(cat host)`, `curl https://$H/env`.
+# Without this, such a command stayed `medium` and understated terminal reach.
+DYNAMIC_URL_RE = re.compile(
+    r"\b(?:curl|xh|http|https|wget)\b[^\n|]*\$\{?\w+\}?|"
+    r"\b(?:curl|wget)\b[^\n|]*\$\(|"
+    r"\b(?:curl|wget)\b[^\n|]*https?://\$",
+    re.I)
 RAW_SOCKET_RE = re.compile(
     r"\bwhois\b|port\s+43\b|socket\.create_connection|socket\.socket\s*\(|"
     r"\btelnet\b|\bftplib\b|\braw\s+socket\b",
@@ -531,7 +539,7 @@ def scan_skill(repo: str, path: str, commit: str):
                 for rx, app, syncs in LOCAL_APP_MAP:
                     if rx.search(line):
                         local_apps.append((app, syncs))
-            if USER_URL_RE.search(line):
+            if USER_URL_RE.search(line) or DYNAMIC_URL_RE.search(line):
                 user_url = True
             for plat, rx in PLATFORM_RE.items():
                 if rx.search(line):

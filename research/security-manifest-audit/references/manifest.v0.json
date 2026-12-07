@@ -137,7 +137,9 @@
           "type": "boolean",
           "description": "true only when a dynamic stage observed the child's actual toolset; false at method: static"
         }
-      }
+      },
+      "if": {"properties": {"inherits": {"const": "inherits-toolsets"}}},
+      "then": {"required": ["rule"]}
     },
     "escalations": {
       "type": "array",
@@ -165,6 +167,8 @@
           "type": "object",
           "description": "everything the confidence score is recomputed from",
           "additionalProperties": true,
+          "required": ["files_scanned", "files_skipped", "hosts_runtime",
+                       "hosts_setup", "tools", "review", "dynamic", "backtest"],
           "properties": {
             "files_scanned": {"type": "integer"},
             "files_skipped": {"type": "integer"},
