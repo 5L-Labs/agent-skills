@@ -1,35 +1,39 @@
-"""OpenAI-compatible transport shared by the two standalone translators."""
-import json
-import urllib.request
+"""Compatibility shim for the WaytoAGI translators.
+
+The transport implementation lives in the reader skill's
+`scripts/translation_common.py` (see PR #182). Import it by file path instead of
+keeping a second byte-for-byte copy that would drift on every transport fix.
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+from pathlib import Path
 
 
-def post_translation(host, model, prompt, lines, timeout, max_tokens):
-    if not host.lower().startswith(("http://", "https://")):
-        raise ValueError("Translation host must use HTTP or HTTPS")
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": prompt},
-            {"role": "user", "content": "Translate to English:\n\n" + "\n".join(lines)},
-        ],
-        "temperature": 0.1,
-        "max_tokens": max_tokens,
-        "stream": False,
-    }
-    req = urllib.request.Request(
-        f"{host.rstrip('/')}/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = json.loads(resp.read())
-    choices = body.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise ValueError("Translation response has no usable choice")
-    choice = choices[0]
-    content = (choice.get("message") or {}).get("content")
-    if choice.get("finish_reason") != "stop":
-        raise ValueError(f"Incomplete translation: {choice.get('finish_reason')}")
-    if not isinstance(content, str) or not content.strip():
-        raise ValueError("Translation response has no text")
-    return content.strip()
+def _canonical_transport() -> Path:
+    override = os.environ.get("WAYTOAGI_READER_DIR")
+    here = Path(__file__).resolve()
+    candidates = [
+        Path(override) / "scripts" / "translation_common.py" if override else None,
+        here.parent.parent / "translation_common.py",
+        here.parents[2] / "media" / "waytoagi-reader" / "scripts" / "translation_common.py",
+        Path("/opt/data/repos/agent-skills/media/waytoagi-reader/scripts/translation_common.py"),
+    ]
+    if override:
+        candidates = candidates[:1] + candidates[2:]  # an explicit override must win
+    for candidate in candidates:
+        if candidate is not None and candidate.is_file():
+            return candidate.resolve()
+    raise RuntimeError("Cannot locate the shared WaytoAGI translation transport; "
+                       "set WAYTOAGI_READER_DIR to the reader deployment root")
+
+
+_SOURCE = _canonical_transport()
+_SPEC = importlib.util.spec_from_file_location("_waytoagi_translation_transport", _SOURCE)
+if _SPEC is None or _SPEC.loader is None:
+    raise RuntimeError(f"Cannot load the shared translation transport at {_SOURCE}")
+_MODULE = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_MODULE)
+
+post_translation = _MODULE.post_translation

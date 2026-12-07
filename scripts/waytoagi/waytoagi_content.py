@@ -7,7 +7,7 @@ item with a Feishu `url`, this script:
   2. Renders the article body as text, PRESERVING external (non-Feishu) hyperlinks
      as markdown `[label](url)` — the reader's default render drops them.
   3. Batch-translates the full body to English via a local OpenAI-compatible
-     endpoint (default qwen3.8), keeping the markdown link labels.
+     endpoint (default qwen3.8-27b-instruct-mtp-d3), keeping the markdown link labels.
   4. Attaches `content_zh` / `content_en` to each item.
   5. Caches both raw article text and translation by URL so re-runs are instant.
 
@@ -15,11 +15,12 @@ Hyperlink policy: external (non-Feishu) links are preserved; internal Feishu doc
 mentions are rendered as their title (text) since they're cross-refs within the wiki.
 
 Usage:
-    waytoagi update-log --flatten | waytoagi_content.py > out.json
+    waytoagi update-log --flatten | python3 scripts/waytoagi/waytoagi_content.py > out.json
 
 Env:
     WAYTOAGI_TRANSLATE_HOST  default http://192.168.100.10:11434
-    WAYTOAGI_TRANSLATE_MODEL default qwen3.8
+    WAYTOAGI_TRANSLATE_MODEL default qwen3.8-27b-instruct-mtp-d3
+    WAYTOAGI_READER_DIR     reader deployment root (contains src/waytoagi_reader)
     WAYTOAGI_CONTENT_CACHE   default $XDG_CACHE_HOME/waytoagi-content
     WAYTOAGI_BATCH_CHARS     default 32000 (zh chars per translation batch; model ctx 64k)
     WAYTOAGI_MAX_ARTICLES    default 0 = unlimited
@@ -124,18 +125,63 @@ def render_article_text(b):
 
 # ── article fetch + render ─────────────────────────────────────────────────
 
+def reader_root() -> Path:
+    """Locate the reader deployment that owns `waytoagi_reader` (once)."""
+    override = os.environ.get("WAYTOAGI_READER_DIR")
+    if override:
+        root = Path(override).expanduser().resolve()
+        if not (root / "src" / "waytoagi_reader" / "bootstrap.py").is_file():
+            raise RuntimeError(
+                f"WAYTOAGI_READER_DIR={root} has no src/waytoagi_reader/bootstrap.py")
+        return root
+    here = Path(__file__).resolve()
+    candidates = (
+        here.parents[1],  # invoked from the reader skill's own scripts/ dir
+        here.parents[2] / "media" / "waytoagi-reader",  # repo copy
+        Path("/opt/data/repos/agent-skills/media/waytoagi-reader"),
+    )
+    for root in candidates:
+        if (root / "src" / "waytoagi_reader" / "bootstrap.py").is_file():
+            return root.resolve()
+    raise RuntimeError(
+        "Cannot locate waytoagi_reader; set WAYTOAGI_READER_DIR to the reader deployment root")
+
+
+_READER_MODULES = None
+
+
+def _reader_modules():
+    """Import the reader modules once, with its src on sys.path exactly once."""
+    global _READER_MODULES
+    if _READER_MODULES is None:
+        src = str(reader_root() / "src")
+        if src not in sys.path:
+            sys.path.insert(0, src)
+        from waytoagi_reader import bootstrap, cache as reader_cache, client
+        _READER_MODULES = (bootstrap, reader_cache, client)
+    return _READER_MODULES
+
+
 def fetch_blocks(url: str, *, use_cache=True):
     """Fetch + extract blocks for one article (cached by URL). Returns dict."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-    from waytoagi_reader.cache import cached_fetch
-    from waytoagi_reader.client import fetch_html
-    from waytoagi_reader.bootstrap import extract_blocks
-    res = cached_fetch(url, fetcher=fetch_html, mode="read+write" if use_cache else "no", ttl=7 * 24 * 3600)
-    return extract_blocks(res.body)
+    bootstrap, reader_cache, client = _reader_modules()
+    res = reader_cache.cached_fetch(
+        url, fetcher=client.fetch_html,
+        mode="read+write" if use_cache else "no", ttl=7 * 24 * 3600)
+    return bootstrap.extract_blocks(res.body)
+
+
+class IncompleteRenderError(RuntimeError):
+    """The SSR payload was truncated: a referenced child block is absent."""
 
 
 def render_page_body(blocks: dict) -> str:
-    """Render the page's content blocks in order. Drop the page root block itself."""
+    """Render the page's content blocks in order. Drop the page root block itself.
+
+    A missing child is a truncated payload, not an empty paragraph: raise so the
+    caller's fresh-fetch retry can obtain a complete article instead of caching
+    a partial one as if it were the whole body.
+    """
     page_id = None
     for bid, b in blocks.items():
         if (b.get("data") or {}).get("type") == "page":
@@ -147,13 +193,14 @@ def render_page_body(blocks: dict) -> str:
     # walk depth-first, collecting text/bullet/quote/heading blocks
     out = []
     seen = set()
+    missing = []
 
     def walk(cid, depth=0):
         if cid not in blocks:
-            # Feishu sometimes serves a TRUNCATED SSR payload (a referenced child
-            # block is simply absent). That must not kill the article — or, via
-            # the non-zero exit, the entire batch. Skip and keep the rest.
-            print(f"[warn] article child block {cid} absent from SSR payload — skipped", file=sys.stderr)
+            # Feishu sometimes serves a TRUNCATED SSR payload. Record it: the
+            # caller must refetch, and a permanently truncated article must fail
+            # rather than be cached as a complete body.
+            missing.append(cid)
             return
         if cid in seen:
             return
@@ -170,6 +217,9 @@ def render_page_body(blocks: dict) -> str:
 
     for cid in order:
         walk(cid)
+    if missing:
+        raise IncompleteRenderError(
+            f"SSR payload missing {len(missing)} child block(s): {', '.join(missing[:5])}")
     return "\n\n".join(out)
 
 
@@ -186,8 +236,44 @@ def _batch_chars() -> int:
     return budget
 
 
-def _post(host, model, lines, timeout):
-    return post_translation(host, model, _SYSTEM_PROMPT, lines, timeout, 16000)
+def _post(host, model, lines, timeout, max_tokens=16000):
+    return post_translation(host, model, _SYSTEM_PROMPT, lines, timeout, max_tokens)
+
+
+_MIN_SPLIT_CHARS = 1000
+
+
+def _translate_chunk(host, model, chunk, timeout, depth=0):
+    """Translate one chunk; split and retry with a smaller budget if capped."""
+    budget = max(2000, 16000 // (2 ** depth))
+    lines = [f"[0] {chunk}"]
+    for attempt in range(3):
+        try:
+            raw = _post(host, model, lines, timeout=300, max_tokens=budget)
+            # strip a leading [0] marker if present, keep the whole body
+            m = re.match(r"\s*\[0\]\s*(.+)$", raw, re.DOTALL)
+            translated = m.group(1).strip() if m else raw.strip()
+            if not translated or translated == "[0]":
+                raise ValueError("Empty article translation")
+            return translated
+        except Exception as e:
+            msg = str(e)
+            capped = ("Incomplete translation" in msg or "context length" in msg
+                      or "max_tokens" in msg)
+            if capped and len(chunk) > _MIN_SPLIT_CHARS:
+                mid = len(chunk) // 2
+                boundary = max(chunk.rfind("\n\n", 0, mid), chunk.rfind("\n", 0, mid))
+                if boundary >= len(chunk) // 4:
+                    mid = boundary + 1
+                print(f"[warn] translation output capped at {budget} tokens; "
+                      f"splitting {len(chunk)}-char chunk", file=sys.stderr)
+                return "\n\n".join(
+                    _translate_chunk(host, model, part, timeout, depth + 1)
+                    for part in (chunk[:mid], chunk[mid:]))
+            print(f"[warn] content chunk attempt {attempt+1} failed: {e}", file=sys.stderr)
+            if attempt < 2:
+                time.sleep(1.0 * (attempt + 1))
+    raise RuntimeError("Article translation chunk failed after retries")
 
 
 def _translate_text(host, model, text):
@@ -216,27 +302,9 @@ def _translate_text(host, model, text):
         text = text[end:]
     out = []
     for c in chunks:
-        if not c.strip():
-            continue
-        lines = [f"[0] {c}"]
-        ok = False
-        for attempt in range(3):
-            try:
-                raw = _post(host, model, lines, timeout=300)
-                # strip a leading [0] marker if present, keep the whole body
-                m = re.match(r"\s*\[0\]\s*(.+)$", raw, re.DOTALL)
-                translated = m.group(1).strip() if m else raw.strip()
-                if not translated or translated == "[0]":
-                    raise ValueError("Empty article translation")
-                out.append(translated)
-                ok = True
-                break
-            except Exception as e:
-                print(f"[warn] content chunk attempt {attempt+1} failed: {e}", file=sys.stderr)
-                time.sleep(1.0 * (attempt + 1))
-        if not ok:
-            raise RuntimeError("Article translation chunk failed after retries")
-    return "\n\n".join(x for x in out if x)
+        if c.strip():
+            out.append(_translate_chunk(host, model, c, timeout=300))
+    return "\n\n".join(out)
 
 
 def _content_cache_dir() -> Path:
@@ -302,6 +370,13 @@ def main(argv=None) -> int:
         return 2
 
     items = doc.get("items", [])
+    # Input siblings have no provenance; only our versioned cache is trusted.
+    # Clear them for EVERY item before the URL/limit checks, so a re-run over
+    # enriched input cannot count stale bodies for skipped items as usable.
+    for it in items:
+        it.pop("content_en", None)
+        it.pop("content_zh", None)
+        it.pop("content_error", None)
     fetched = 0
     failed = 0
     for it in items:
@@ -309,12 +384,11 @@ def main(argv=None) -> int:
         if not url:
             continue
         if args.limit and fetched >= args.limit:
-            break
+            # Mark intentional skips so the pipeline validator does not raise
+            # "Missing content" and discard the bodies that did finish.
+            it["content_error"] = f"beyond the article limit ({args.limit})"
+            continue
         fetched += 1
-        # Input siblings have no provenance; only our versioned cache is trusted.
-        it.pop("content_en", None)
-        it.pop("content_zh", None)
-        it.pop("content_error", None)
         last_err = None
         for attempt in (1, 2):
             fresh = attempt == 2  # 2nd attempt refetches: SSR payloads are sometimes served truncated

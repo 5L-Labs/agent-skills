@@ -2,7 +2,7 @@
 """jargon-weekly-notify: deterministic weekly jargon digest (no_agent cron).
 
 Posts the week's NEW jargon terms (first_seen within the last 7 days) to the
-Signal "Weekly Updates" group, with meanings at all three complexity levels and
+Signal "Weekly AI Updates" group, with meanings at all three complexity levels and
 a per-source frequency breakdown from the registry's seen_in history.
 
 Silent (empty stdout) when there are no new terms for the week. State kept in
@@ -129,11 +129,15 @@ def main():
 
     state = {}
     if os.path.exists(STATE_PATH):
+        # Fail closed: an unreadable state file may still contain a posted-week
+        # marker. Resetting it to {} would allow a duplicate post.
         try:
             with open(STATE_PATH) as f:
                 state = json.load(f)
-        except Exception:
-            state = {}
+        except (OSError, ValueError) as e:
+            print(f"ERROR: cannot read state {STATE_PATH}: {e}; refusing to post",
+                  file=sys.stderr)
+            raise SystemExit(1)
     posted_weeks = set(state.get("posted_weeks", []))
 
     wk = week_key()
@@ -141,13 +145,15 @@ def main():
         .strftime("%Y-%m-%d")
 
     new_terms = []
-    if wk in posted_weeks:
+    if wk in posted_weeks and not self_test:
         # Already posted for this ISO week: stay silent, so a re-run (manual
         # trigger, catch-up, retry) can never double-post the same week.
         sys.exit(0)
     for t, e in sorted(terms.items(), key=lambda kv: kv[1].get("first_seen", "")):
         fs = e.get("first_seen", "")
-        if fs >= cutoff:
+        # The jargon registry contract suppresses saturated terms from every
+        # audience-facing digest; they stay in the registry for tracking only.
+        if fs >= cutoff and not e.get("saturated"):
             new_terms.append((t, e))
 
     if self_test:
