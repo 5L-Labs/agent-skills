@@ -247,10 +247,12 @@ For Ad-Hoc Paper List and Daily Digest with Dedup workflows, see
 [`references/digest-workflows.md`](references/digest-workflows.md).
 These are deployment-specific and not part of the upstream skill.
 
-**Go-forward rule:** every ad-hoc paper analysis is archived to
-`/opt/data/references/paper-pile.md` (table row + cluster tally + pattern log,
-grep-verified) BEFORE the digest is sent to the user. The pile is the durable
-recall/mining/novelty-clustering record — a delivered-but-unarchived analysis is a bug.
+**Deployment-specific go-forward rule:** where the paper-pile archive is configured,
+every ad-hoc paper analysis must be archived BEFORE the digest is sent to the user.
+See Step 5 in [`references/digest-workflows.md`](references/digest-workflows.md) for
+the row format, cluster tally, pattern log, and grep verification. The pile is the
+durable recall/mining/novelty-clustering record — a delivered-but-unarchived
+analysis is a bug.
 
 ## Complete Research Workflow
 

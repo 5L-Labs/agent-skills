@@ -13,7 +13,8 @@ instead of asking for daily discovery, use this workflow:
 ### Step 1: Parse the input
 Extract arXiv IDs from the user's input. Handle:
 - Full URLs: `https://arxiv.org/abs/2402.03300` → `2402.03300`
-- Versioned IDs: `2402.03300v1` → `2402.03300`
+- Versioned IDs: `2402.03300v1` → `2402.03300` (keep the full versioned ID as
+  `version read` for the archive row — never discard it before archiving)
 - Comma or newline-separated lists.
 
 ### Step 2: Fetch metadata for specific IDs
@@ -28,19 +29,21 @@ root = ET.parse(sys.stdin).getroot()
 papers = []
 for entry in root.findall('a:entry', ns):
     title = entry.find('a:title', ns).text.strip().replace('\n', ' ')
-    arxiv_id = entry.find('a:id', ns).text.strip().split('/abs/')[-1].split('v')[0]
+    versioned_id = entry.find('a:id', ns).text.strip().split('/abs/')[-1]
+    arxiv_id = versioned_id.split('v')[0]
     published = entry.find('a:published', ns).text[:10]
     authors = ', '.join(a.find('a:name', ns).text for a in entry.findall('a:author', ns))
     summary = entry.find('a:summary', ns).text.strip()
     cats = ', '.join(c.get('term') for c in entry.findall('a:category', ns))
-    papers.append({'id': arxiv_id, 'title': title, 'authors': authors, 'published': published, 'summary': summary, 'categories': cats})
-    print(f'PAPER|{arxiv_id}||{title}||{authors}||{published}||{summary}||{cats}')
+    papers.append({'id': arxiv_id, 'version_read': versioned_id, 'title': title, 'authors': authors, 'published': published, 'summary': summary, 'categories': cats})
+    print(f'PAPER|{arxiv_id}|{versioned_id}||{title}||{authors}||{published}||{summary}||{cats}')
 "
 ```
 
 ### Step 3: Popularity, Themes, and Jargon
 - Fetch Semantic Scholar citation metrics for each paper (skip if published
-  <48h ago to avoid rate limits; default to 0).
+  <48h ago to avoid rate limits). If a count cannot be fetched, record it as
+  `unavailable (YYYY-MM-DD)` — never treat an unavailable count as `0`.
 - Classify each paper using the `unified-digest-themes` skill taxonomy.
 - Decode jargon using the `jargon` skill (respecting saturation filters and
   per-digest deduplication).
@@ -53,15 +56,16 @@ jargon notes, and a raw links section at the end.
 ### Step 5: Archive the analysis to paper pile — BEFORE sending
 The digest is NOT delivered until the pile is written and verified.
 Append to `/opt/data/references/paper-pile.md` (running list for recall/mining/novelty clustering):
-- One table row: `# | added date | ID (no version) | version read | short title | cluster (C1-) | venue/status | one-line claim | primary numbers | link`
+- One row per analyzed paper: `# | added date | ID (no version) | version read | short title | cluster (C1-) | venue/status | one-line claim | primary numbers | link`; use the `version read` value preserved in Step 2 (with its `vN` suffix), not the stripped ID
 - Never fabricate citation counts; when unavailable record as "unavailable (date)"
+- Update the cluster tally (counts per `C1-` cluster in the Novelty section) for each archived paper
 - Update the pattern log (Novelty / pattern log section) when the clustering story changes
-- Verify with `grep` the row landed BEFORE composing the delivery message
-- If the pile write fails, report the failure in the message instead of pretending it archived
+- Verify with `grep` that every row landed BEFORE composing the delivery message
+- If the pile write fails, do NOT deliver the digest; retry the append and tell the user the digest is held because archiving failed
 - Destroy no data: the pile file lives in `/opt/data/references/` (outside the skills tree, survives nightly rebuilds)
 
 Order of operations is firm: fetch → metadata → citations → jargon/registry → format → **pile
-archive + grep-verify** → deliver to user. A digest sent without its row in the pile is a
+archive + grep-verify** → deliver to user. A digest sent without its rows in the pile is a
 delivered-but-lost analysis; treat that as a bug worth a follow-up append.
 
 ---

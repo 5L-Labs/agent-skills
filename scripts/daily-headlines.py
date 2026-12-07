@@ -153,6 +153,7 @@ def main() -> tuple[str, int]:
                     cur.append({"url": u, "first_seen": today})
                     seen_urls.add(u)
         tmp = SEEN_STATE.with_suffix(".json.tmp")
+        SEEN_STATE.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps(cur))
         os.replace(tmp, SEEN_STATE)
 
