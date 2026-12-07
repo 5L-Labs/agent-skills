@@ -129,3 +129,61 @@ today's date. Write to the consumption directory only:
 
 ### Step 4: Prune stale entries
 Remove cache entries older than 30 days to keep the file small.
+
+---
+
+## Deterministic Prep and Dedup
+
+The digest must not ask the model to fetch XML or rewrite JSON. A local model
+will try to inline the whole cache into a `python3 -c` call, hit its output cap,
+and loop on blocked heredocs.
+
+- `scripts/arxiv_daily_prep.py` fetches the 20 newest cs.CL papers, strips
+  versions, drops IDs already in `shown_papers.json`, selects up to 10, fills
+  with recent seen papers marked `PREVIOUSLY_FEATURED`, and prints full
+  metadata + abstracts. Run it once; do not fetch or parse anything else.
+- `scripts/arxiv_shown_update.py --ids <displayed IDs>` updates both the
+  canonical repo copy and the skills mirror atomically, prunes entries older
+  than 30 days, and verifies each ID landed. Run it only after the digest text
+  is composed.
+- Never use `python3 -c`, heredocs, or inline JSON in the cron prompt. The
+  model should only summarize the prep script's output.
+
+## InstaXiv Story Links and Generated Headers
+
+InstaXiv renders a subset of recent arXiv papers as slide stories with generated
+header images. The index is small and recent-only — never assume coverage.
+
+- Story page: `https://instaxiv.com/p/<arxiv-id>`
+- Flow feed anchored at a story: `https://instaxiv.com/flow?id=<arxiv-id>`
+- Generated header PNG: `https://instaxiv.com/api/og/<arxiv-id>/<slide>` (slide 1..N, ~300 KB)
+- Feed/summary JSON: `https://instaxiv.com/api/feed`
+
+### Resolve before linking
+
+`scripts/instaxiv_resolve.py --ids <id,id,...>` probes `/api/og/<id>/1`,
+downloads indexed headers to `/opt/data/cache/instaxiv/`, and prints one line
+per ID:
+
+```
+2612.06167|https://instaxiv.com/p/2612.06167|/opt/data/cache/instaxiv/2612.06167-header.png
+2612.07866|-|-
+```
+
+Append `Story: <url>` only for lines with a URL. A `404` means the paper is not
+indexed and `/p/<id>` redirects to the homepage, so a story link would be a
+dead end. Never infer coverage from a paper's date or topic.
+
+### Digest integration
+
+- `arxiv-daily-papers` runs the resolver after selecting papers and appends
+  resolved story links to each entry.
+- `arxiv-instaxiv-image` (`no_agent`, Mon/Thu 08:12 UTC) reads the cached
+  digest, resolves the IDs, and sends the lead indexed paper's header to Signal
+  through `signal-media-delivery`. One image per digest; state in
+  `/opt/data/state/instaxiv-digest.json` prevents duplicate sends.
+- Discord gets the story links but not the image. Signal gets both.
+- Native `MEDIA:/path` still fails when signal-cli lives outside the Hermes
+  mount namespace. The follow-up job uses the data-URI sender from the
+  `signal-media-delivery` skill instead.
+
