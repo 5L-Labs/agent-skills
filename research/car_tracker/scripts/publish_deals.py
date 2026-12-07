@@ -171,43 +171,6 @@ def get_color_and_options(car, api_key):
         
     return color
 
-def get_msrp_info(car, api_key):
-    vin = car.get("vin")
-    if vin and vin in seen_listings_db and seen_listings_db[vin].get("msrp"):
-        return seen_listings_db[vin]["msrp"]
-        
-    # Ensure color/options fetching has populated cache
-    get_color_and_options(car, api_key)
-    
-    details = None
-    listing_id = car.get("id")
-    if listing_id and listing_id in details_cache:
-        details = details_cache[listing_id]
-    elif vin and vin in details_cache:
-        details = details_cache[vin]
-        
-    msrp = None
-    if details:
-        # Check vehicle build combined_msrp
-        vehicle = details.get("vehicle", {})
-        build = vehicle.get("build", {})
-        msrp = build.get("combined_msrp") or build.get("base_msrp")
-        if not msrp:
-            # Check pricing line_items
-            pricing = details.get("pricing", {})
-            if pricing:
-                for item in pricing.get("line_items", []):
-                    if item.get("role") == "pricing_anchor" or item.get("subtype") == "msrp":
-                        msrp = item.get("amount_usd")
-                        break
-                        
-    if msrp and vin:
-        if vin not in seen_listings_db:
-            seen_listings_db[vin] = {}
-        seen_listings_db[vin]["msrp"] = msrp
-        
-    return msrp
-
 def abbreviate_color(color_name):
     if not color_name or color_name.strip().upper() == "TBD":
         return "TBD"
