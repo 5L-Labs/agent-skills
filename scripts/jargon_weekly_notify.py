@@ -294,6 +294,10 @@ def big_ideas(terms, registry, model=None, max_areas=4):
             return []
     ideas = []
     for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            # a valid JSON list can still contain null/strings; skip them rather
+            # than letting item.get() abort the whole post
+            continue
         area = str(item.get("area", "")).strip()
         idea = re.sub(r"\s+", " ", str(item.get("idea", ""))).strip()
         wiki = str(item.get("wiki", "")).strip()
@@ -364,8 +368,14 @@ def render(terms, registry, ideas, gloss, omitted=0, def_chars=DEFAULT_DEF_CHARS
     ranked = sorted(by_area.items(), key=lambda kv: -len(kv[1]))
 
     head = ["Weekly AI updates — new jargon seen across this week's feeds:", ""]
-    head.append(f"{total_terms or len(terms)} new terms across {len(by_area)} areas: "
-                + ", ".join(f"{a} ({len(ts)})" for a, ts in ranked))
+    shown = len(terms)
+    total = total_terms or shown
+    areas = ", ".join(f"{a} ({len(ts)})" for a, ts in ranked)
+    if total != shown:
+        head.append(f"{total} new terms this week — showing {shown} across "
+                    f"{len(by_area)} areas: {areas}")
+    else:
+        head.append(f"{total} new terms across {len(by_area)} areas: {areas}")
     head.append("")
     if ideas:
         head.append("THE BIG IDEAS")
@@ -582,8 +592,14 @@ def main():
               f"nothing was sent and no state was written")
         return
 
-    posted_weeks.add(wk)
-    atomic_write(STATE_PATH, {"posted_weeks": sorted(posted_weeks)})
+    if target == SIGNAL_TARGET:
+        posted_weeks.add(wk)
+        atomic_write(STATE_PATH, {"posted_weeks": sorted(posted_weeks)})
+    else:
+        # A run at another target (a test group, a DM) must not consume the week
+        # for the production group, or that group never receives the digest.
+        print(f"NOTE: posted {wk} to {target}, not the production group; the week is "
+              f"left unmarked so {SIGNAL_TARGET} still gets it", file=sys.stderr)
 
     tail = (f" (top {max_terms} by frequency; {len(omitted)} more kept in the registry)"
             if omitted else "")
