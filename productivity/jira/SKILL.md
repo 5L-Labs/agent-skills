@@ -12,12 +12,12 @@ license: MIT
 Any interaction with the Atlassian instance at terraalpha.atlassian.net. Project HOMEWORK is the shared work queue for Nick and the editors; the Daily Open Work Reminder cron reads it.
 
 ## Connection
-- Tools live under `mcp__atlassian__*` (41 tools: searchJiraIssuesUsingJql, createJiraIssue, getVisibleJiraProjects, ...).
+- Tools live under `mcp__atlassian__*` (exact count varies by auth mode/scopes/product access; e.g. searchJiraIssuesUsingJql, createJiraIssue, getVisibleJiraProjects, ...).
 - cloudId: `1ad9038f-7601-4cfd-ad22-9f24cb1fc0f4` (the site URL terraalpha.atlassian.net also works as cloudId).
-- Health check: call getAccessibleAtlassianResources + atlassianUserInfo (both take no args) to confirm auth and scopes (read:jira-work, write:jira-work).
+- Health check: call getAccessibleAtlassianResources + atlassianUserInfo (both take no args) to confirm authentication; verify the MCP connection has the scopes required by its auth mode (for Rovo MCP: `read:jira:agent-interface`, `write:jira:agent-interface`).
 
 ## Query the work queue
-- mcp__atlassian__searchJiraIssuesUsingJql(cloudId, jql, fields, maxResults).
+- mcp__atlassian__searchJiraIssuesUsingJql(cloudId, jql, fields, maxResults). Request `maxResults: 100`, follow `pageInfo.endCursor` as `nextPageToken` while `pageInfo.hasNextPage` is true, and accumulate every page before formatting. Count the accumulated issues — a single result page must never be treated as "ALL open issues".
 - Standard queue JQL: `project = HOMEWORK AND status not in (Done, Closed, Canceled) ORDER BY priority DESC, created ASC`
 - Default fields cover summary/status/issuetype/priority/assignee/reporter/created/updated/resolution/project; pass `fields` explicitly when you need comments/labels/components.
 - Empty results are a valid answer: report "no open issues" — never fabricate items.

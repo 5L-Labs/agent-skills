@@ -19,4 +19,4 @@
 
 ## Format-Specific Checks
 
-- [ ] Phone-width: each line short enough to read on mobile without wrapping badly
+- [ ] Phone-width: every rendered line is ≤ 50 characters; long summaries are truncated with an ellipsis (`…`) before the `(type, status)` suffix

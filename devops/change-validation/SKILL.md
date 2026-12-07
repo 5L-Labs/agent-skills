@@ -33,7 +33,7 @@ After the change is complete and we've seen at least one good trial run, create 
 Add an entry to this skill's registry so we remember to check:
 
 1. Read `references/validation-registry.json` in THIS skill's directory
-2. Add a new entry: `{"skill": "<name>", "last_change": "<ISO date>", "spec": "references/validation-spec.md"}`
+2. Add a new entry: `{"skill": "<name>", "last_change": "<ISO date>", "spec": "references/validation-spec.md", "last_validated": null, "last_result": null}`
 3. Write it back
 
 ### Step 3: Validate at Next Run
@@ -44,6 +44,7 @@ When the affected skill's cron job fires or the user runs it manually:
 2. Capture the actual output
 3. Compare against every MUST and MUST NOT in the spec
 4. Record pass/fail for each criterion
+5. Update that skill's registry entry: `last_validated` = today's ISO date, `last_result` = aggregate `pass` or `fail` (all criteria must pass for `pass`)
 
 ### Step 4: Triage on Failure
 

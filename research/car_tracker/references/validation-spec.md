@@ -9,17 +9,17 @@
 - [ ] Each trim header shows target OTD price when available (e.g. "— target $58,451")
 - [ ] Each trim header shows NO target price when target_otd_price is null (e.g. Pacifica, Lexus TX)
 - [ ] Table has exactly 6 columns: #, Dealer (mi), Price, Δ, Color, C/O
-- [ ] Column `#` contains row numbers (1, 2) matching the URL index list below
+- [ ] Column `#` contains row numbers (1, 2) matching the URL index list below; rows without a URL keep a numbered placeholder so every row maps to an entry
 - [ ] Δ values are formatted as "$X,XXX" (no "+" prefix, no leading space)
 - [ ] Price values are formatted as "$XX,XXX" (no leading space between $ and digits)
 - [ ] Dealer column contains state code and distance in "XX NNNmi" format (no parentheses, no em-dash)
 - [ ] C/O column uses compact format like "3/3,2/2" (NOT "C: 3/3 | O: 2/2")
 - [ ] Color column uses abbreviated names (Pearl, Storm, Black, Blue, etc.) — NOT full names
-- [ ] Dealer URLs appear as numbered list AFTER the table (1. https://...)
-- [ ] Benchmark line appears after URLs: "*Benchmark: cheapest active $XX,XXX — Dealer ST NNNmi*"
+- [ ] When a trim has new arrivals, dealer URLs appear as numbered list AFTER the table, one entry per table row (placeholder when URL missing)
+- [ ] Benchmark line appears for every trim with active inventory: "*Benchmark: cheapest active $XX,XXX — Dealer ST NNNmi*"
 - [ ] At most 2 rows per trim in the New Arrivals section
 - [ ] "No new listings appeared on the market since last check." when state is current
-- [ ] "No active new inventory matching specifications found." when API returns zero matches
+- [ ] "No active new inventory matching specifications found." when the resolved API + saved `comprehensive_search_results.json` set contains zero matches
 
 ## Negative Checks (MUST NOT be present)
 

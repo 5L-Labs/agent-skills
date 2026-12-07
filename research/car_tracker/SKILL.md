@@ -46,7 +46,7 @@ The tracker monitors target profiles specified in `config/target_profiles.json`.
 
 ## How to Run
 
-Execute the tool via the project's virtualenv Python interpreter:
+Execute the tool with Python from the active project environment:
 
 ```bash
 python research/car_tracker/scripts/publish_deals.py
@@ -56,13 +56,13 @@ python research/car_tracker/scripts/publish_deals.py
 
 Running `publish_deals.py` generates a structured Markdown bulletin designed for phone-width display:
 
-*   **Header**: Each trim shows its target OTD price (e.g. `— target $58,451`)
+*   **Header**: Trims with a `target_otd_price` show it (e.g. `— target $58,451`); trims without one show no target
 *   **🆕 New Arrivals (Top 2 Closest)**: The 2 closest genuinely-new listings (by proximity to Yonkers, NY), sorted by distance
 *   **Phone-width columns**: `#` | `Dealer (mi)` | `Price` | `Δ` | `Color` | `C/O`
     *   `#`: Row index matching the numbered URL list below the table
     *   `Δ`: Price delta from the cheapest active listing on the market
     *   `Color`: Abbreviated paint color (e.g. Pearl, Storm, Black)
     *   `C/O`: Compact target-options compliance (e.g. `3/3,2/2` = 3 of 3 critical, 2 of 2 optional)
-*   **Dealer URLs**: Numbered reference list after the table, indexed by row number. Each table row's `#` column maps to the corresponding URL in the list.
+*   **Dealer URLs**: Numbered reference list after the table, indexed by row number. Each table row's `#` column maps to the corresponding URL in the list; rows without a URL get a placeholder entry so indices stay aligned.
 *   **Benchmark line**: Shows the cheapest active listing price and location for comparison
-*   **State caching**: Vehicle colors, MSRPs, and feature summaries are cached in `seen_listings_db` for zero-latency repeat runs
+*   **State caching**: Vehicle colors and feature summaries are cached in `seen_listings_db` for zero-latency repeat runs
