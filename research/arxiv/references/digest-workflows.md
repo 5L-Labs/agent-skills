@@ -132,6 +132,23 @@ Remove cache entries older than 30 days to keep the file small.
 
 ---
 
+## Deterministic Prep and Dedup
+
+The digest must not ask the model to fetch XML or rewrite JSON. A local model
+will try to inline the whole cache into a `python3 -c` call, hit its output cap,
+and loop on blocked heredocs.
+
+- `scripts/arxiv_daily_prep.py` fetches the 20 newest cs.CL papers, strips
+  versions, drops IDs already in `shown_papers.json`, selects up to 10, fills
+  with recent seen papers marked `PREVIOUSLY_FEATURED`, and prints full
+  metadata + abstracts. Run it once; do not fetch or parse anything else.
+- `scripts/arxiv_shown_update.py --ids <displayed IDs>` updates both the
+  canonical repo copy and the skills mirror atomically, prunes entries older
+  than 30 days, and verifies each ID landed. Run it only after the digest text
+  is composed.
+- Never use `python3 -c`, heredocs, or inline JSON in the cron prompt. The
+  model should only summarize the prep script's output.
+
 ## InstaXiv Story Links and Generated Headers
 
 InstaXiv renders a subset of recent arXiv papers as slide stories with generated

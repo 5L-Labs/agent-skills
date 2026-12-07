@@ -87,7 +87,7 @@ def main() -> int:
         return 0
 
     text = digest_path.read_text()
-    ids = list(dict.fromkeys(re.findall(r"\((\d{4}\.\d{4,5})\)", text)))
+    ids = list(dict.fromkeys(re.findall(r"(?:\(|/abs/)(\d{4}\.\d{4,5})", text)))
     if not ids:
         log(f"{args.date} no arXiv IDs in digest; skipped")
         return 0
@@ -117,7 +117,9 @@ def main() -> int:
         return 0
 
     lead = hits[0]
-    match = re.search(r"\*\*(.+?)\*\*\s*\(" + re.escape(lead["id"]) + r"\)", text)
+    match = re.search(r"\[([^\]]+)\]\(https://arxiv\.org/abs/" + re.escape(lead["id"]) + r"\)", text)
+    if not match:
+        match = re.search(r"\*\*(.+?)\*\*\s*\(" + re.escape(lead["id"]) + r"\)", text)
     title = match.group(1).strip() if match else f"arXiv {lead['id']}"
     caption = f"{title} — {lead['story']}"
 
