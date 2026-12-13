@@ -1,7 +1,7 @@
 ---
 name: jargon
 description: Detect, decode, and track jargon terms across digest pipelines. Maintains a registry of domain-specific acronyms and terms with plainspeak translations at multiple sophistication levels.
-version: 1.3.0
+version: 1.4.0
 author: Hermes Agent
 license: MIT
 metadata:
@@ -86,6 +86,24 @@ For newly detected terms found during this run:
 
 Group multiple jargon notes on the same `**Jargon:**` line if many terms appear in one paper. Separate entries with periods. Use kindergarten level for general-audience channels, high-school for technical channels.
 
+## Historical Prevalence Scanning (weekly report)
+
+Run `/opt/data/scripts/jargon-weekly-report.py [YYYY-MM-DD]` — it is the whole workflow. Do NOT re-implement scanning by pulling cache files into context: the window is 46+ files / ~500KB.
+
+- Scans the 14-day window ending the report date plus the prior 14 days as baseline.
+- Corpora: `hn-brief` = `cache/hn-brief/YYYY/MM/DD/formatted-digest.txt` **and** the flat archive `cache/hn-brief-email/YYYY-MM-DD.txt`; `xdigest` = `tweets-raw.txt`; `arxiv` and `ai-news` = `formatted-digest.txt`.
+- Ranks registered terms by mentions. Trend = mentions-per-scanned-file vs the prior window with a ±25% deadband (`↑↓→`); the raw day-count trend is stored too.
+- Bumps `last_seen` + `seen_in` (capped 80) on the runtime registry, atomically.
+- Writes `/opt/data/cache/jargon-prevalence-<date>.json`, which is the baseline for later trend comparisons.
+- Surfaces unknown ALL-CAPS acronyms with context snippets (filtered against NOISE/ENTITY sets and shouted words).
+
+Pitfalls:
+
+- A source reporting `0 files` is a **cache outage, not a vocabulary fact**. The daily HN cache stopped writing `hn-brief/YYYY/MM/DD` on 2026-08-16 and moved to `hn-brief-email/YYYY-MM-DD.txt`; `collect()` therefore accepts both nested-date and `{DATE}` filename specs. Check per-source file counts before believing any trend.
+- Coverage differs between windows (job outages), so raw counts are not comparable — only mentions-per-file is.
+- Unknown-acronym lists are mostly noise (PDF, USB, CSS) and entity names. Promote only terms that are genuinely domain-specific.
+- Add confirmed terms with a script that derives `first_seen`/`last_seen`/`seen_in` by scanning the cache, then atomic-writes the registry. Never hand-edit the 600KB store.
+
 ## Registry Maintenance
 
 - New terms are discovered during digest runs (Step 3)
@@ -104,5 +122,6 @@ When a digest run detects one of these and it is NOT yet marked saturated, add `
 
 ## Version History
 
+- 1.4.0 (2026-12-13): Added the Historical Prevalence Scanning section — canonical weekly script, the four corpora including the `hn-brief-email` flat archive that replaced the nested daily cache on 2026-08-16, the mention-rate trend method, snapshot location, and the coverage pitfalls that make raw counts misleading.
 - 1.3.0 (2026-09-22): Added explicit Baseline Saturated Terms list (RAG, VLM, CUA, TTS, SLM, LLM, SFT, NLP, ASR, OCR) and a maintenance step to mark them saturated when detected. Prevents daily digests from re-explaining common baseline terms.
 - 1.2.0 (2026-06-14): Added saturation filter — terms marked `"saturated": true` are suppressed from digest output. Added per-digest deduplication to avoid re-explaining the same term across multiple papers in one run.
