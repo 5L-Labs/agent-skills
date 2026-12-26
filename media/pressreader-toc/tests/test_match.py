@@ -104,7 +104,21 @@ def test_byline_full_names_prefers_leading_name():
     names = _byline_full_names(
         "By Signe Johansen Variations: oranges and grapefruit are also excellent"
     )
-    assert "signe johansen" in names
+    assert names and names[0] == "signe johansen"
+
+
+def test_byline_full_names_stops_run_at_coauthor_and():
+    names = _byline_full_names("By John Smith and Jane Doe in London")
+    assert names[0] == "john smith"
+    assert "jane doe" in names
+
+
+def test_byline_full_names_normalizes_accents_and_soft_hyphens():
+    names = _byline_full_names("By José María Aznar")
+    assert names and names[0] == "jose maria aznar"
+
+    names = _byline_full_names("By Sofie\u00adberg Lund")
+    assert names and names[0] == "sofieberg lund"
 
 
 def test_byline_full_names_dedupes_repeated_name():

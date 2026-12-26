@@ -55,8 +55,11 @@ def update_env(env_path: Path, blob: str, dry_run: bool = False) -> str:
     body = "\n".join(out_lines).rstrip() + "\n"
     if dry_run:
         return body
-    env_path.write_text(body)
-    os.chmod(env_path, 0o600)
+    # Create/open with 0600 so the cookie is never readable group/world
+    # between creation and the chmod.
+    fd = os.open(env_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as env_file:
+        env_file.write(body)
     return body
 
 
@@ -84,6 +87,7 @@ def main() -> int:
     print(f"Parsed {len(cookies)} cookies.", file=sys.stderr)
     if dry_run:
         print("(dry-run; not writing)", file=sys.stderr)
+        print(body)
     else:
         print(f"Wrote {env_path} (mode 600).", file=sys.stderr)
     return 0

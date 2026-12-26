@@ -13,6 +13,7 @@ import logging
 import os
 import random
 import re
+import unicodedata
 import subprocess
 import sys
 import time
@@ -103,6 +104,11 @@ def _byline_full_names(byline: str) -> list[str]:
     in byline order — the leading name is the author, later capitalized words
     are usually notes. Repeated names ('Jamie Dimon Jamie Dimon') collapse."""
     byline = _clean_byline(byline)
+    # PressReader text carries soft hyphens and accented letters that the
+    # ASCII token regex would mangle ('Sofia­berg', 'José' → 'Jos').
+    byline = unicodedata.normalize(
+        "NFKD", byline.replace("\u00ad", "").replace("\u00a0", " "))
+    byline = "".join(c for c in byline if not unicodedata.combining(c))
     tokens = re.findall(r"[A-Za-z']+", byline)
     names: list[str] = []
     i = 0
@@ -111,7 +117,8 @@ def _byline_full_names(byline: str) -> list[str]:
             i += 1
             continue
         seq: list[str] = []
-        while i < len(tokens) and tokens[i][:1].isupper():
+        while (i < len(tokens) and tokens[i][:1].isupper()
+               and tokens[i].lower() != "and"):
             seq.append(tokens[i])
             i += 1
         # Collapse an exact repetition of the same name ('Jamie Dimon Jamie Dimon')

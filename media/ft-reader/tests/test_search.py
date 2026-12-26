@@ -54,6 +54,19 @@ def _make_mock_client(html_text):
     return client
 
 
+def _make_newssearch_client(items):
+    """Client whose newssearch call returns a successful JSON payload."""
+    from unittest.mock import MagicMock
+
+    client = MagicMock()
+    client._build_cookie_header.return_value = "FTSession_s=fake"
+    client.user_agent = "Mozilla/5.0"
+    response = MagicMock()
+    response.json.return_value = {"results": items}
+    client._request.return_value = response
+    return client
+
+
 def test_get_search_returns_structured_payload(tmp_path, search_html):
     from ft_reader.cache import Cache
 
@@ -90,7 +103,7 @@ def test_get_search_no_cache_bypasses(tmp_path, search_html):
 
     cache = Cache(tmp_path / "cache")
     poisoned = {"schema_version": 1, "query": "poisoned", "results": []}
-    cache.set_json("GET", _cache_key("q", None, None), poisoned)
+    cache.set_json("GET", _cache_key("q", None, None, 5), poisoned)
 
     client = _make_mock_client(search_html)
     second = get_search("q", client=client, cache=cache, no_cache=True)
@@ -98,14 +111,90 @@ def test_get_search_no_cache_bypasses(tmp_path, search_html):
     assert second != poisoned
     assert second["query"] == "q"
     assert second["results"]
+    # --no-cache must not populate the cache: the poisoned entry is untouched.
+    assert cache.get_json("GET", _cache_key("q", None, None, 5), 999999) == poisoned
 
 
-def test_get_search_limit_applied(search_html):
+def test_get_search_newssearch_primary_path(tmp_path):
+    """The primary authenticated newssearch path: request shape and
+    normalized result fields."""
+    from ft_reader.cache import Cache
+
+    client = _make_newssearch_client([{
+        "uuid": "3e668dfa-b24f-4bfa-8dbb-8dbd30ba8ee6",
+        "teaser": {
+            "id": "3e668dfa-b24f-4bfa-8dbb-8dbd30ba8ee6",
+            "title": "A midwinter solution",
+            "url": "https://www.ft.com/content/3e668dfa-b24f-4bfa-8dbb-8dbd30ba8ee6",
+            "firstPublishedDate": "2026-12-24T10:00:00Z",
+            "standfirst": "How Norway bridges the holidays",
+            "byline": [["Signe Johansen"]],
+        },
+    }])
+    cache = Cache(tmp_path / "cache")
+
+    out = get_search("romjul", client=client, cache=cache)
+
+    request = client._request.call_args
+    assert "app-api.ft.com/newssearch/romjul" in request.args[0]
+    assert "start=0" in request.args[0] and "limit=5" in request.args[0]
+    assert request.kwargs["headers"]["Cookie"] == "FTSession_s=fake"
+    assert out["schema_version"] == 1
+    r = out["results"][0]
+    assert r["uuid"] == "3e668dfa-b24f-4bfa-8dbb-8dbd30ba8ee6"
+    assert r["url"] == "https://www.ft.com/content/3e668dfa-b24f-4bfa-8dbb-8dbd30ba8ee6"
+    assert r["title"] == "A midwinter solution"
+    assert r["published"] == "2026-12-24T10:00:00Z"
+    assert r["standfirst"] == "How Norway bridges the holidays"
+    assert r["author"] == "Signe Johansen"
+
+
+def test_get_search_limit_applied(tmp_path, search_html):
+    from ft_reader.cache import Cache
+
     client = _make_mock_client(search_html)
+    cache = Cache(tmp_path / "cache")
 
-    out = get_search("Anthropic China", limit=3, client=client, cache=None)
+    out = get_search("Anthropic China", limit=3, client=client, cache=cache)
 
     assert len(out["results"]) <= 3
+
+
+def test_get_search_cache_key_includes_limit(tmp_path, search_html):
+    """A smaller cached limit must not cap later, larger searches."""
+    from ft_reader.cache import Cache
+
+    client = _make_mock_client(search_html)
+    cache = Cache(tmp_path / "cache")
+
+    small = get_search("Anthropic China", limit=2, client=client, cache=cache)
+    large = get_search("Anthropic China", limit=5, client=client, cache=cache)
+
+    assert len(small["results"]) == 2
+    assert len(large["results"]) == 5
+
+
+def test_get_search_date_window_enforced_client_side(tmp_path):
+    """newssearch ignores date params, so get_search filters by parsed
+    published values (inclusive); undated items are kept."""
+    from ft_reader.cache import Cache
+
+    client = _make_newssearch_client([
+        {"uuid": "a" * 8, "teaser": {"title": "November",
+                                     "firstPublishedDate": "2026-11-30T00:00:00Z"}},
+        {"uuid": "b" * 8, "teaser": {"title": "December",
+                                     "firstPublishedDate": "2026-12-15T00:00:00Z"}},
+        {"uuid": "c" * 8, "teaser": {"title": "January",
+                                     "firstPublishedDate": "2027-01-02T00:00:00Z"}},
+        {"uuid": "d" * 8, "teaser": {"title": "Undated"}},
+    ])
+    cache = Cache(tmp_path / "cache")
+
+    out = get_search("romjul", date_from="20261201", date_to="20261231",
+                     client=client, cache=cache)
+
+    titles = [r["title"] for r in out["results"]]
+    assert titles == ["December", "Undated"]
 
 
 def test_live_search(pytestconfig):

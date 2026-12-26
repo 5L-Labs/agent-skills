@@ -6,14 +6,19 @@ other app-api endpoints, no Cloudflare bot-detection issues.
 Fallback path: scrape www.ft.com/search HTML (used if newssearch returns
 a non-200 for any reason).
 
-Results are cached 30 days keyed by normalized query string.
+Results are cached 30 days keyed by query, limit, and date window.
+
+The date flags are enforced client-side: the newssearch endpoint ignores
+date parameters in every format tried, so get_search filters results by
+their parsed `published` value (inclusive) after fetching. Items without a
+parseable date are kept rather than silently dropped.
 """
 from __future__ import annotations
 
 import html
 import re
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Optional
 
 from .cache import Cache, TTL_ARTICLE
@@ -175,8 +180,43 @@ def _scrape_search(query: str, *, limit: int, date_from: Optional[str],
     return _parse_results(r.text, limit=limit)
 
 
-def _cache_key(query: str, date_from: Optional[str], date_to: Optional[str]) -> str:
-    return f"GET {NEWSSEARCH_BASE}/{urllib.parse.quote(query)}&df={date_from or ''}&dt={date_to or ''}"
+def _cache_key(query: str, date_from: Optional[str], date_to: Optional[str],
+               limit: int) -> str:
+    return (f"GET {NEWSSEARCH_BASE}/{urllib.parse.quote(query)}"
+            f"&df={date_from or ''}&dt={date_to or ''}&n={limit}")
+
+
+def _parse_date(value: Optional[str]) -> Optional[date]:
+    """Accept YYYYMMDD (the CLI flag format) and ISO timestamps."""
+    if not value:
+        return None
+    v = value.strip()
+    if re.fullmatch(r"\d{8}", v):
+        try:
+            return date(int(v[:4]), int(v[4:6]), int(v[6:8]))
+        except ValueError:
+            return None
+    try:
+        return datetime.fromisoformat(v.replace("Z", "+00:00")).date()
+    except ValueError:
+        return None
+
+
+def _in_window(published: Optional[str], date_from: Optional[str],
+               date_to: Optional[str]) -> bool:
+    """Inclusive client-side date filter (newssearch ignores date params)."""
+    if not date_from and not date_to:
+        return True
+    d = _parse_date(published)
+    if d is None:
+        return True  # keep undated items rather than silently dropping them
+    lo = _parse_date(date_from)
+    hi = _parse_date(date_to)
+    if lo and d < lo:
+        return False
+    if hi and d > hi:
+        return False
+    return True
 
 
 def get_search(query: str, *, limit: int = 5, date_from: Optional[str] = None,
@@ -184,7 +224,7 @@ def get_search(query: str, *, limit: int = 5, date_from: Optional[str] = None,
                cache: Optional[Cache] = None, no_cache: bool = False) -> dict:
     """Search ft.com via app-api.ft.com/newssearch (falls back to HTML scrape)."""
     cache = cache or Cache()
-    cache_key = _cache_key(query, date_from, date_to)
+    cache_key = _cache_key(query, date_from, date_to, limit)
 
     if not no_cache:
         cached = cache.get_json("GET", cache_key, TTL_SEARCH)
@@ -199,10 +239,13 @@ def get_search(query: str, *, limit: int = 5, date_from: Optional[str] = None,
         results = _scrape_search(query, limit=limit, date_from=date_from,
                                  date_to=date_to, client=client)
 
+    results = [r for r in results
+               if _in_window(r.get("published"), date_from, date_to)]
     payload = {
         "schema_version": 1,
         "query": query,
         "results": results[:limit],
     }
-    cache.set_json("GET", cache_key, payload)
+    if not no_cache:
+        cache.set_json("GET", cache_key, payload)
     return payload

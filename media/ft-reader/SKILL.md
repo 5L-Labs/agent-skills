@@ -13,7 +13,7 @@ metadata:
 
 # ft-reader
 
-Programmatic FT.com access via the user's logged-in session cookies. Exposes four CLI commands; all emit JSON on stdout for consumption by other agents/skills.
+Programmatic FT.com access via the user's logged-in session cookies. Exposes five CLI commands; all emit JSON on stdout for consumption by other agents/skills.
 
 ## When to Use — natural-language → command
 
@@ -106,7 +106,7 @@ ft myft --download-audio       # also download every available MP3 to cache
 
 ### `ft search "<query>"`
 
-Query FT content. Primary path is the app-api `newssearch` endpoint (same host/auth as headlines/articles, no bot-wall); if that fails it falls back to scraping the www.ft.com/search HTML. Results are cached 30 days keyed by query, so re-runs (e.g. after matcher tuning) are free.
+Query FT content. Primary path is the app-api `newssearch` endpoint (same host/auth as headlines/articles, no bot-wall); if that fails it falls back to scraping the www.ft.com/search HTML. `--date-from/--date-to` are enforced client-side on the results' `published` values (newssearch ignores date parameters in every format tried); undated items are kept. Results are cached 30 days keyed by query, limit, and date window, so re-runs (e.g. after matcher tuning) are free.
 
 ```
 ft search "Anthropic China loopholes" --limit 5
@@ -141,7 +141,7 @@ See `schemas/*.json` for full JSON Schemas. Quick examples:
 
 ## Cache
 
-`media/ft-reader/cache/` by default; override with `FT_CACHE_DIR`. Tiered TTL: articles + MP3s 30d, headlines + MyFT lists + audio-checks 1h.
+`media/ft-reader/cache/` by default; override with `FT_CACHE_DIR`. Tiered TTL: articles + MP3s + search results 30d, headlines + MyFT lists + audio-checks 1h.
 
 ## Tests
 
