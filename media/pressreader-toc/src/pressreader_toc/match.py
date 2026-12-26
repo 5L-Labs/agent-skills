@@ -113,7 +113,7 @@ def _byline_full_names(byline: str) -> list[str]:
     names: list[str] = []
     i = 0
     while i < len(tokens):
-        if not tokens[i][:1].isupper():
+        if not tokens[i][:1].isupper() or tokens[i].lower() == "and":
             i += 1
             continue
         seq: list[str] = []

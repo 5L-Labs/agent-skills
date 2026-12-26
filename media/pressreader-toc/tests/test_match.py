@@ -113,6 +113,14 @@ def test_byline_full_names_stops_run_at_coauthor_and():
     assert "jane doe" in names
 
 
+def test_byline_full_names_capitalized_and_terminates():
+    """PressReader sometimes title-cases 'And' in co-author bylines; a
+    capitalized conjunction must be skipped, not stall the loop."""
+    names = _byline_full_names("By John Smith And Jane Doe")
+    assert names[0] == "john smith"
+    assert "jane doe" in names
+
+
 def test_byline_full_names_normalizes_accents_and_soft_hyphens():
     names = _byline_full_names("By José María Aznar")
     assert names and names[0] == "jose maria aznar"

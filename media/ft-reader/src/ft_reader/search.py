@@ -22,7 +22,7 @@ from datetime import date, datetime, timezone
 from typing import Optional
 
 from .cache import Cache, TTL_ARTICLE
-from .client import FTClient
+from .client import FTClient, FTError
 
 NEWSSEARCH_BASE = "https://app-api.ft.com/newssearch"
 SEARCH_BASE = "https://www.ft.com/search"
@@ -202,16 +202,15 @@ def _parse_date(value: Optional[str]) -> Optional[date]:
         return None
 
 
-def _in_window(published: Optional[str], date_from: Optional[str],
-               date_to: Optional[str]) -> bool:
-    """Inclusive client-side date filter (newssearch ignores date params)."""
-    if not date_from and not date_to:
+def _in_window(published: Optional[str], lo: Optional[date],
+               hi: Optional[date]) -> bool:
+    """Inclusive client-side date filter (newssearch ignores date params).
+    Bounds are pre-validated; an item with an unparseable date is kept."""
+    if lo is None and hi is None:
         return True
     d = _parse_date(published)
     if d is None:
         return True  # keep undated items rather than silently dropping them
-    lo = _parse_date(date_from)
-    hi = _parse_date(date_to)
     if lo and d < lo:
         return False
     if hi and d > hi:
@@ -223,6 +222,15 @@ def get_search(query: str, *, limit: int = 5, date_from: Optional[str] = None,
                date_to: Optional[str] = None, client: Optional[FTClient] = None,
                cache: Optional[Cache] = None, no_cache: bool = False) -> dict:
     """Search ft.com via app-api.ft.com/newssearch (falls back to HTML scrape)."""
+    lo = _parse_date(date_from) if date_from else None
+    hi = _parse_date(date_to) if date_to else None
+    if date_from and lo is None:
+        raise FTError(f"invalid --date-from {date_from!r}: expected YYYYMMDD or an ISO date")
+    if date_to and hi is None:
+        raise FTError(f"invalid --date-to {date_to!r}: expected YYYYMMDD or an ISO date")
+    if lo and hi and hi < lo:
+        raise FTError(f"--date-to {date_to!r} is before --date-from {date_from!r}")
+
     cache = cache or Cache()
     cache_key = _cache_key(query, date_from, date_to, limit)
 
@@ -239,8 +247,7 @@ def get_search(query: str, *, limit: int = 5, date_from: Optional[str] = None,
         results = _scrape_search(query, limit=limit, date_from=date_from,
                                  date_to=date_to, client=client)
 
-    results = [r for r in results
-               if _in_window(r.get("published"), date_from, date_to)]
+    results = [r for r in results if _in_window(r.get("published"), lo, hi)]
     payload = {
         "schema_version": 1,
         "query": query,

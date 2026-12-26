@@ -197,6 +197,19 @@ def test_get_search_date_window_enforced_client_side(tmp_path):
     assert titles == ["December", "Undated"]
 
 
+def test_get_search_rejects_bad_date_bounds(tmp_path):
+    from ft_reader.cache import Cache
+    from ft_reader.client import FTError
+
+    cache = Cache(tmp_path / "cache")
+    with pytest.raises(FTError):
+        get_search("q", date_from="not-a-date", client=_make_newssearch_client([]),
+                   cache=cache)
+    with pytest.raises(FTError):
+        get_search("q", date_from="20261231", date_to="20261201",
+                   client=_make_newssearch_client([]), cache=cache)
+
+
 def test_live_search(pytestconfig):
     import os
 
