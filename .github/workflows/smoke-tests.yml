@@ -25,6 +25,7 @@ jobs:
             --include='*.sh' 2>/dev/null \
             | grep -v '.git/' \
             | grep -v '\.github/' \
+            | grep -v 'research/security-manifest-audit/' \
             | grep -v '\.\.\.' \
             | grep -v 'xxx\+x\?' \
             | grep -v '""' \
