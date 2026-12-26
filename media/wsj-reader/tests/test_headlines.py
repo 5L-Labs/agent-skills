@@ -4,7 +4,11 @@ import pytest
 import responses
 
 from wsj_reader.cache import Cache
-from wsj_reader.headlines import PINNED_SUMMARY_COLLECTION_HASH, get_headlines
+from wsj_reader.headlines import (
+    PINNED_SUMMARY_COLLECTION_HASH,
+    _normalize_graphql_item,
+    get_headlines,
+)
 
 CALIBRE_RECIPE_URL = (
     "https://raw.githubusercontent.com/kovidgoyal/calibre/master/recipes/wsj.recipe"
@@ -456,10 +460,51 @@ def test_graphql_uses_calibre_hash_and_mobile_summary(fake_env, monkeypatch):
     a = out["articles"][0]
     assert a["headline"] == "Mobile summary headline"
     assert a["summary"] == "Mobile summary body"
+    assert a["flashline"] == "World"
     assert a["byline"] == "By A Reporter"
     assert a["image_url"] == "https://images.wsj.net/im-9"
     gateway_calls = [c for c in responses.calls if "shared-data" in c.request.url]
     assert any("b" * 64 in unquote(c.request.url) for c in gateway_calls)
+
+
+def test_flashline_shapes_normalize_to_string():
+    """flattenedSummary serves a bare string, mobileSummary a {'text': ...} node;
+    both must come out as a plain string (or None)."""
+    def item(flat_fl, mobile_fl):
+        content = {}
+        if flat_fl is not None:
+            content["flattenedSummary"] = {"flashline": flat_fl}
+        if mobile_fl is not None:
+            content["mobileSummary"] = {"flashline": mobile_fl}
+        return {"id": "x",
+                "content": {"sourceUrl": "https://www.wsj.com/x", **content}}
+
+    assert _normalize_graphql_item(
+        item("World", {"text": "Tech"}))["flashline"] == "World"
+    assert _normalize_graphql_item(
+        item({"hide": True}, {"text": "Tech"}))["flashline"] == "Tech"
+    assert _normalize_graphql_item(
+        item(None, {"text": "Tech"}))["flashline"] == "Tech"
+    assert _normalize_graphql_item(
+        item({"hide": True}, None))["flashline"] is None
+
+
+@responses.activate
+def test_graphql_payload_cached_across_calibre_sources(fake_env, monkeypatch):
+    """A second call inside the recipe's 24h TTL must hit the payload cache —
+    the fresh ('calibre') and cached ('calibre-cached') resolves share one key."""
+    monkeypatch.setenv("WSJ_REQUEST_SPACING_MS", "100")
+    _add_calibre_recipe("b" * 64)
+    responses.add(
+        responses.GET,
+        re.compile(r"https://shared-data\.dowjones\.io/gateway/graphql.*"),
+        json={"data": {"summaryCollectionContent": {"collectionItems": []}}},
+        status=200,
+    )
+    get_headlines(via="graphql", limit=5)
+    get_headlines(via="graphql", limit=5)
+    gateway_calls = [c for c in responses.calls if "shared-data" in c.request.url]
+    assert len(gateway_calls) == 1
 
 
 @responses.activate
