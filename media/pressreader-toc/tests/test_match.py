@@ -15,6 +15,7 @@ from pressreader_toc.match import (
     _is_generic_title,
     _norm_title,
     _score,
+    _byline_full_names,
     _byline_surnames,
     match_stories,
 )
@@ -76,6 +77,63 @@ def test_byline_surnames_location():
     surnames = _byline_surnames("ELEANOR OLCOTT — BEIJING")
     assert "olcott" in surnames
     assert "beijing" not in surnames
+
+
+def test_byline_surnames_truncated_recipe_notes():
+    """Real 2026-12-24 case: TOC byline trails into recipe notes; surname
+    extraction must not pick up food words ('variations', 'chicory')."""
+    byline = (
+        "By Signe Johansen Variations: oranges and grapefruit are also excellent "
+        "in this salad, either with the clementines or in place of them. Pears, "
+        "apples, roast quince and persimmon can also be added for extra sweetness "
+        "and texture (although too much fruit slightly defeats the point of the "
+        "leafy bitterness of this dish). Chicory, frisée, watercress and spinach "
+        "can also be deployed instead of radicchio. Grilled halloumi, goats "
+        "cheese, feta and fried tofu all work in lieu of the blue cheese."
+    )
+    surnames = _byline_surnames(byline)
+    assert "johansen" in surnames
+    assert "variations" not in surnames
+    assert "chicory" not in surnames
+    assert "grilled" not in surnames
+    assert "pears" not in surnames
+
+
+def test_byline_full_names_prefers_leading_name():
+    """Author-scoped search should use the byline's leading full name."""
+    names = _byline_full_names(
+        "By Signe Johansen Variations: oranges and grapefruit are also excellent"
+    )
+    assert names and names[0] == "signe johansen"
+
+
+def test_byline_full_names_stops_run_at_coauthor_and():
+    names = _byline_full_names("By John Smith and Jane Doe in London")
+    assert names[0] == "john smith"
+    assert "jane doe" in names
+
+
+def test_byline_full_names_capitalized_and_terminates():
+    """PressReader sometimes title-cases 'And' in co-author bylines; a
+    capitalized conjunction must be skipped, not stall the loop."""
+    names = _byline_full_names("By John Smith And Jane Doe")
+    assert names[0] == "john smith"
+    assert "jane doe" in names
+
+
+def test_byline_full_names_normalizes_accents_and_soft_hyphens():
+    names = _byline_full_names("By José María Aznar")
+    assert names and names[0] == "jose maria aznar"
+
+    names = _byline_full_names("By Sofie\u00adberg Lund")
+    assert names and names[0] == "sofieberg lund"
+
+
+def test_byline_full_names_dedupes_repeated_name():
+    names = _byline_full_names(
+        "by Jamie Dimon Jamie Dimon is the chairman and CEO of JPMorganChase"
+    )
+    assert names == ["jamie dimon"]
 
 
 # ---------------------------------------------------------------------------
@@ -192,13 +250,14 @@ def test_resumable_skips_already_matched(tmp_path):
     result_payload = json.dumps({
         "schema_version": 1,
         "results": [{"uuid": "x", "url": "https://ft.com/content/x",
-                     "title": "Test", "published": None, "author": None}]
+                     "title": "New story", "published": None, "author": None}]
     })
     script = tmp_path / "ft"
     call_count_file = tmp_path / "calls.txt"
     script.write_text(
         f'#!/usr/bin/env python3\nimport sys\n'
-        f'open({str(call_count_file)!r}, "a").write("1\\n")\n'
+        f'if "search" in sys.argv:\n'
+        f'    open({str(call_count_file)!r}, "a").write("1\\n")\n'
         f'print({result_payload!r})\nsys.exit(0)\n'
     )
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
@@ -210,4 +269,6 @@ def test_resumable_skips_already_matched(tmp_path):
     ]
     match_stories(entries, date(2026, 7, 4), ft_binary=str(script))
     calls = call_count_file.read_text().strip().splitlines() if call_count_file.exists() else []
-    assert len(calls) == 1  # only "New story" was searched
+    # Only "New story" triggered an ft SEARCH. (An unmatched story also runs
+    # `ft article` body fetches as fallback strategies; those don't count.)
+    assert len(calls) == 1
