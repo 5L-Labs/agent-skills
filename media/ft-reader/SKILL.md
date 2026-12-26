@@ -1,7 +1,7 @@
 ---
 name: ft-reader
-description: Read FT.com articles, top headlines per section, audio (MP3) links, and the user's MyFT saved articles using their authenticated browser session. Emits structured JSON for downstream skills. 30-day article/audio cache, 1-hour cache for headline/list endpoints.
-version: 0.1.0
+description: Read FT.com articles, top headlines per section, search results, audio (MP3) links, and the user's MyFT saved articles using their authenticated browser session. Emits structured JSON for downstream skills. 30-day article/audio/search cache, 1-hour cache for headline/list endpoints.
+version: 0.2.0
 author: Nick Lange
 license: Apache-2.0
 metadata:
@@ -21,6 +21,7 @@ Programmatic FT.com access via the user's logged-in session cookies. Exposes fou
 |---|---|
 | "give me today's FT headlines", "what's new on FT", "top FT stories in <section>" | `ft headlines [--section <id>] [--limit N]` |
 | "read me the FT article at <url>", "summarize this FT piece", "what does this FT article say" | `ft article <uuid-or-url>` |
+| "search FT for <topic>", "find the FT article about <x>", "which FT pieces mention <query>" | `ft search "<query>" [--limit N] [--date-from YYYYMMDD] [--date-to YYYYMMDD]` |
 | "download the FT audio for this", "give me the MP3 of this FT article", "is there a listen-to version" | `ft audio <uuid-or-url> [--download]` |
 | "show my FT saved list", "what's in my MyFT", "queue up everything I saved for listening" | `ft myft [--download-audio]` |
 
@@ -102,6 +103,17 @@ The user's MyFT saved-articles list. Each item already includes inline audio met
 ft myft --limit 50
 ft myft --download-audio       # also download every available MP3 to cache
 ```
+
+### `ft search "<query>"`
+
+Query FT content. Primary path is the app-api `newssearch` endpoint (same host/auth as headlines/articles, no bot-wall); if that fails it falls back to scraping the www.ft.com/search HTML. Results are cached 30 days keyed by query, so re-runs (e.g. after matcher tuning) are free.
+
+```
+ft search "Anthropic China loopholes" --limit 5
+ft search "romjul" --limit 10 --date-from 20261218 --date-to 20261224
+```
+
+Each result: `{uuid, url, title, published, standfirst, author}`. The `--date-from/--date-to` flags are accepted and forwarded, but the newssearch endpoint currently ignores date windows (verified 2026-12-26) — filter by `published` client-side when precision matters.
 
 ## Output JSON shapes
 
