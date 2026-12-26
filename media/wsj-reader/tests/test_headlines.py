@@ -505,6 +505,10 @@ def test_graphql_payload_cached_across_calibre_sources(fake_env, monkeypatch):
     get_headlines(via="graphql", limit=5)
     gateway_calls = [c for c in responses.calls if "shared-data" in c.request.url]
     assert len(gateway_calls) == 1
+    # The recipe must be cached too: a re-fetch per call would still show one
+    # gateway call (the payload cache masks it).
+    recipe_calls = [c for c in responses.calls if "raw.githubusercontent.com" in c.request.url]
+    assert len(recipe_calls) == 1
 
 
 @responses.activate
