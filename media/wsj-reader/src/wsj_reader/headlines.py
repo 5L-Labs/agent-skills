@@ -239,6 +239,22 @@ def _homepage_byline(item: dict) -> Optional[str]:
     return None
 
 
+def _flashline_text(flat: dict, mobile: dict) -> Optional[str]:
+    """Normalize flashline to a plain string.
+
+    flattenedSummary serves a bare string, mobileSummary a {'text': ...} node.
+    A node without text (styling-only) yields None rather than the dict.
+    """
+    for node in (flat.get("flashline"), mobile.get("flashline")):
+        if isinstance(node, dict):
+            text = node.get("text")
+            if text:
+                return str(text)
+        elif node:
+            return str(node)
+    return None
+
+
 def _walk_dicts(value):
     if isinstance(value, dict):
         yield value
@@ -312,9 +328,13 @@ def _get_headlines_via_graphql(
         # whole collection; the requested limit is applied client-side below.
         variables = {"id": collection_id}
 
+    # One stable cache token for both Calibre sources ('calibre' and
+    # 'calibre-cached' resolve the same recipe); 'pinned' uses different
+    # variables, so it must keep its own key.
+    src_token = "calibre" if source != "pinned" else "pinned"
     cache_url = (
         f"{WSJClient.GRAPHQL_BASE}?op=summaryCollectionContent&col={collection_id}"
-        f"&src={source}&n={variables.get('articleLimitPerCollection', 'all')}"
+        f"&src={src_token}&n={variables.get('articleLimitPerCollection', 'all')}"
     )
     payload = None if no_cache else cache.get_json("GET", cache_url, TTL_HEADLINES)
     degraded_from = None
@@ -331,7 +351,7 @@ def _get_headlines_via_graphql(
             variables["articleLimitPerCollection"] = GRAPHQL_LIMIT_CEILING
             cache_url = (
                 f"{WSJClient.GRAPHQL_BASE}?op=summaryCollectionContent"
-                f"&col={collection_id}&n={GRAPHQL_LIMIT_CEILING}"
+                f"&col={collection_id}&src={src_token}&n={GRAPHQL_LIMIT_CEILING}"
             )
             payload = client.graphql_get(sha, variables, space=False)
         except UpstreamError as exc:
@@ -442,7 +462,7 @@ def _normalize_graphql_item(item: dict) -> Optional[dict]:
         "headline": headline,
         "summary": desc,
         "section": content.get("sectionName"),
-        "flashline": flat.get("flashline") or mobile.get("flashline"),
+        "flashline": _flashline_text(flat, mobile),
         "published": content.get("publishedDateTimeUtc"),
         "image_url": image_url,
         "byline": byline,
