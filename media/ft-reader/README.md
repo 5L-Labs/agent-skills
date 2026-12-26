@@ -85,7 +85,7 @@ All three point at the same `ft` CLI and document the same JSON contract (`schem
 
 `cache/` in this directory by default. Override with `FT_CACHE_DIR=/some/path`. TTL is tiered:
 
-- Article body, MP3 file: **30 days**
+- Article body, MP3 file, search results: **30 days**
 - `/structure/v14` (front + sections), MyFT list, audio-availability check: **1 hour**
 
 `--no-cache` bypasses on read and write.

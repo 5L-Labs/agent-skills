@@ -206,6 +206,9 @@ def test_get_search_rejects_bad_date_bounds(tmp_path):
         get_search("q", date_from="not-a-date", client=_make_newssearch_client([]),
                    cache=cache)
     with pytest.raises(FTError):
+        get_search("q", date_to="not-a-date", client=_make_newssearch_client([]),
+                   cache=cache)
+    with pytest.raises(FTError):
         get_search("q", date_from="20261231", date_to="20261201",
                    client=_make_newssearch_client([]), cache=cache)
 
