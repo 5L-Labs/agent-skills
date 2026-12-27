@@ -4,32 +4,113 @@ on:
   workflow_run:
     workflows: ["Smoke Tests"]
     types: [completed]
+  schedule:
+    # 14:00 UTC = 08:00 America/Chicago (09:00 during CDT)
+    - cron: "0 14 * * *"
 
 permissions:
   contents: write
   pull-requests: write
 
+concurrency:
+  group: auto-merge
+  cancel-in-progress: false
+
 jobs:
+  # Merges the PR whose branch just went green, minutes after its smoke tests pass.
+  # GH_REPO is required: this job has no checkout, so gh would otherwise try to
+  # resolve the repo via git and die with "fatal: not a git repository".
   auto-merge:
     runs-on: ubuntu-latest
-    if: github.event.workflow_run.conclusion == 'success'
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
     steps:
       - name: Merge PR on green
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          echo "Smoke tests passed (run #${{ github.event.workflow_run.id }})"
-
           HEAD_BRANCH="${{ github.event.workflow_run.head_branch }}"
-          echo "Looking for PRs with head branch: $HEAD_BRANCH"
+          echo "Smoke tests passed (run #${{ github.event.workflow_run.id }}) on $HEAD_BRANCH"
 
           PR_NUMBER=$(gh pr list --head "$HEAD_BRANCH" --state open --json number --jq '.[0].number // empty')
-
           if [ -z "$PR_NUMBER" ]; then
-            echo "No open PR found for this commit"
+            echo "No open PR for this branch (likely a push to main)"
             exit 0
           fi
 
           echo "Auto-merging PR #$PR_NUMBER..."
           gh pr merge "$PR_NUMBER" --squash --delete-branch
           echo "Merged."
+
+  # Daily sweep over every open PR: merge when smoke tests are green, close when
+  # they fail or the branch conflicts with main, and leave everything ambiguous
+  # (pending runs, drafts, PRs with no run yet) open for a human.
+  daily-sweep:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule'
+    steps:
+      - name: Sweep open PRs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          SUMMARY="$GITHUB_STEP_SUMMARY"
+          echo "## Daily PR sweep — $(date -u +%F)" >> "$SUMMARY"
+
+          gh pr list --state open \
+            --json number,headRefName,headRefOid,mergeable,mergeStateStatus,isDraft \
+            --jq '.[] | [.number, .headRefName, .headRefOid, .mergeable, .mergeStateStatus, (.isDraft|tostring)] | @tsv' \
+            > /tmp/prs.tsv
+
+          if [ ! -s /tmp/prs.tsv ]; then
+            echo "No open PRs." >> "$SUMMARY"
+            exit 0
+          fi
+
+          while IFS=$'\t' read -r NUM BRANCH SHA MERGEABLE STATE DRAFT; do
+            echo "PR #$NUM ($BRANCH): mergeable=$MERGEABLE state=$STATE draft=$DRAFT"
+
+            if [ "$DRAFT" = "true" ]; then
+              echo "- #$NUM skipped — draft" >> "$SUMMARY"
+              continue
+            fi
+
+            if [ "$MERGEABLE" = "CONFLICTING" ] || [ "$STATE" = "DIRTY" ]; then
+              echo "- #$NUM closed — conflicts with main" >> "$SUMMARY"
+              gh pr close "$NUM" --comment \
+                "Closing automatically: this branch conflicts with \`main\` and can no longer be merged. Rebase and reopen (or ping me) if it's still wanted."
+              continue
+            fi
+
+            SMOKE=$(gh api "repos/$GH_REPO/commits/$SHA/check-runs" \
+              --jq '[.check_runs[] | select(.name == "smoke-tests")][0] | ((.conclusion // .status) // "none" | ascii_downcase)')
+
+            case "$SMOKE" in
+              success)
+                if [ "$MERGEABLE" != "MERGEABLE" ]; then
+                  echo "- #$NUM skipped — smoke green but merge state is $STATE" >> "$SUMMARY"
+                  continue
+                fi
+                echo "- #$NUM merging — smoke tests green" >> "$SUMMARY"
+                if gh pr merge "$NUM" --squash --delete-branch; then
+                  echo "  merged OK" >> "$SUMMARY"
+                else
+                  echo "  merge FAILED — check logs" >> "$SUMMARY"
+                fi
+                ;;
+              FAILURE|TIMED_OUT|STARTUP_FAILURE)
+                echo "- #$NUM closed — smoke tests $SMOKE" >> "$SUMMARY"
+                gh pr close "$NUM" --comment \
+                  "Closing automatically: smoke tests failed on the latest commit (\`$SMOKE\`). Fix and reopen if the change is still wanted."
+                ;;
+              none)
+                echo "- #$NUM skipped — no smoke-tests run on this head" >> "$SUMMARY"
+                ;;
+              *)
+                echo "- #$NUM skipped — smoke tests still $SMOKE" >> "$SUMMARY"
+                ;;
+            esac
+          done < /tmp/prs.tsv
+
+          cat "$SUMMARY"
