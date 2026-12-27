@@ -47,6 +47,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = p.parse_args(argv)
     try:
         if args.cmd == "run":
+            if args.batch_chars is not None and args.batch_chars <= 0:
+                raise ValueError(f"--batch-chars must be positive, got {args.batch_chars}")
             client = ChatClient(host=args.host, model=args.model)
             records = load_records(Path(args.input), id_key=args.id_key, text_key=args.text_key)
             report = run(
@@ -55,7 +57,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 date_key=args.date_key, month=args.month,
                 sentences=args.sentences, extra_instructions=args.instructions,
                 workers=args.workers,
-                batch_chars=args.batch_chars or DEFAULT_BATCH_CHARS,
+                batch_chars=args.batch_chars if args.batch_chars is not None
+                else DEFAULT_BATCH_CHARS,
             )
             print(json.dumps(report, indent=2))
             return 0

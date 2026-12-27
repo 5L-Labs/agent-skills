@@ -5,8 +5,9 @@ version: 0.1.0
 author: Nick Lange
 license: Apache-2.0
 metadata:
-  tags: [summarize, digest, llm, batch, pipeline]
-  related_skills: [unified-digest-themes, pressreader-toc, ft-reader]
+  hermes:
+    tags: [summarize, digest, llm, batch, pipeline]
+    related_skills: [unified-digest-themes, pressreader-toc, ft-reader]
 ---
 
 # summarize
@@ -36,7 +37,7 @@ cd media/summarize && python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 | `SUMMARIZE_LLM_API_KEY` | *(none)* | Sent as `Authorization: Bearer` when the endpoint needs one |
 | `SUMMARIZE_TIMEOUT_MS` | `120000` | Per-request timeout |
 | `SUMMARIZE_MAX_TOKENS` | `2048` | Per-response cap; a truncated response is an error, not silent loss |
-| `SUMMARIZE_MAX_RETRIES` | `2` | Retries on 5xx/network with exponential backoff |
+| `SUMMARIZE_MAX_RETRIES` | `2` | Retries on 5xx/network with exponential backoff (chat completions — `run` and `ping` — only; `models` makes a single request) |
 
 ## Commands
 
@@ -51,11 +52,12 @@ List model ids the endpoint advertises.
 ### `summarize run <input> --out-dir DIR [options]`
 
 Input: JSONL or a JSON array of records — at minimum `{"id": ..., "text": ...}`;
-extra fields pass through. Options: `--month YYYY-MM` (filter on the `date`
-key), `--id-key/--text-key/--date-key`, `--sentences N` (per-item summary
-length, default 3), `--instructions "..."` (extra map-prompt instructions),
-`--workers N` (default 4; the backend queues), `--batch-chars` (reduce batch
-budget, default ~24k), `--host/--model` (override env).
+other fields are carried alongside each item for downstream use but are not
+written to `summaries.jsonl` or the digest. Options: `--month YYYY-MM` (filter
+on the `date` key), `--id-key/--text-key/--date-key`, `--sentences N` (per-item
+summary length, default 3), `--instructions "..."` (extra map-prompt
+instructions), `--workers N` (default 4; the backend queues), `--batch-chars`
+(reduce batch budget, default ~24k), `--host/--model` (override env).
 
 What it produces in `--out-dir`:
 
@@ -68,8 +70,8 @@ Example — one month of Life & Arts entries from the pressreader cache:
 
 ```sh
 python3 - <<'EOF' > /tmp/dec.jsonl
-import json, glob
-for f in sorted(glob.glob('/Users/njl/.pressreader/issues/v99e-2026-12-*.json')):
+import json, glob, os
+for f in sorted(glob.glob(os.path.expanduser('~/.pressreader/issues/v99e-2026-12-*.json'))):
     d = json.load(open(f))
     for e in d['entries']:
         if e['bucket'] == 'life-arts':

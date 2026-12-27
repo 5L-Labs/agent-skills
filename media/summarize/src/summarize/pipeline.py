@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -59,12 +61,16 @@ def load_records(path: Path, *, id_key: str, text_key: str) -> list[dict]:
     return out
 
 
+_MONTH_RE = re.compile(r"(\d{4})-(\d{2})")
+
+
 def filter_month(records: list[dict], month: str | None, *, date_key: str) -> list[dict]:
     """Keep records whose date_key starts with 'YYYY-MM'; all records if no month."""
-    if not month:
+    if month is None:
         return list(records)
-    if len(month) != 7 or month[4] != "-":
-        raise ValueError(f"--month must be YYYY-MM, got {month!r}")
+    m = _MONTH_RE.fullmatch(month)
+    if m is None or not 1 <= int(m.group(2)) <= 12:
+        raise ValueError(f"--month must be YYYY-MM with month 01-12, got {month!r}")
     kept = [r for r in records if str(r.get(date_key, "")).startswith(month)]
     if not kept:
         raise ValueError(f"no records dated in {month}")
@@ -111,6 +117,14 @@ class _Cache:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
+def _record_id(r: dict, id_key: str, text_key: str) -> str:
+    """Stable id: the record's id when present, else a hash-derived synthetic one."""
+    val = r.get(id_key)
+    if val is None:
+        return f"item-{_sha(r[text_key])[:12]}"
+    return str(val)
+
+
 def run_map(
     records: list[dict],
     client: ChatClient,
@@ -130,19 +144,19 @@ def run_map(
     prompt_sha = _sha(system + "|" + client.model)
     cache = _Cache(out_dir / "summaries.jsonl", client.model)
 
-    todo = []
+    todo: dict[tuple[str, str], str] = {}  # (id, text_sha) -> text, deduplicated
     for r in records:
-        rid = str(r.get(id_key) or f"item-{_sha(r[text_key])[:12]}")
+        rid = _record_id(r, id_key, text_key)
         tsha = _sha(r[text_key])
         if not cache.has(rid, tsha, prompt_sha):
-            todo.append((rid, r[text_key]))
+            todo.setdefault((rid, tsha), r[text_key])
 
-    def one(job: tuple[str, str]) -> dict:
-        rid, text = job
+    def one(job: tuple[tuple[str, str], str]) -> dict:
+        (rid, tsha), text = job
         summary = client.chat(system, text)
         return {
             "id": rid,
-            "text_sha": _sha(text),
+            "text_sha": tsha,
             "model": client.model,
             "prompt_sha": prompt_sha,
             "summary": summary,
@@ -150,11 +164,19 @@ def run_map(
 
     done = 0
     if todo:
+        first_error: BaseException | None = None
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            futures = [pool.submit(one, job) for job in todo]
+            futures = [pool.submit(one, job) for job in todo.items()]
             for fut in as_completed(futures):
-                cache.add(fut.result())
+                try:
+                    cache.add(fut.result())
+                except Exception as exc:  # noqa: BLE001 — drain, then re-raise first
+                    if first_error is None:
+                        first_error = exc
+                    continue
                 done += 1
+        if first_error is not None:
+            raise first_error
     return {"prompt_sha": prompt_sha, "summarized": done, "cached": len(records) - done}
 
 
@@ -169,11 +191,31 @@ def load_summaries(out_dir: Path, records: list[dict], *, id_key: str, text_key:
         by_key[(row["id"], row["text_sha"], row["prompt_sha"])] = row["summary"]
     out = []
     for r in records:
-        rid = str(r.get(id_key) or f"item-{_sha(r[text_key])[:12]}")
+        rid = _record_id(r, id_key, text_key)
         summary = by_key[(rid, _sha(r[text_key]), prompt_sha)]
         out.append({"id": rid, "text": r[text_key], "summary": summary,
                     "source": {k: v for k, v in r.items() if k != text_key}})
     return out
+
+
+def _reduce_fingerprint(items: list[dict], batch_chars: int) -> str:
+    """Hash of everything the fold depends on: the summaries in order + budget."""
+    joined = "\x00".join(it["summary"] for it in items) + f"|{batch_chars}"
+    return _sha(joined)
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Write via a temp file + rename so an interruption never leaves a partial
+    checkpoint that a later run would treat as complete."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _part_index(p: Path) -> int:
+    """Numeric index of a reduce part (batch 10 must sort after batch 2)."""
+    m = re.search(r"(\d+)$", p.stem)
+    return int(m.group(1)) if m else 0
 
 
 def run_reduce(
@@ -183,9 +225,15 @@ def run_reduce(
     *,
     batch_chars: int = DEFAULT_BATCH_CHARS,
 ) -> str:
-    """Fold item summaries level by level until one digest remains; resumable."""
+    """Fold item summaries level by level until one digest remains; resumable.
+
+    Checkpoint files carry a fingerprint of the summaries and batch budget, so
+    changed inputs or settings start a fresh fold instead of reusing stale parts.
+    """
+    fp = _reduce_fingerprint(items, batch_chars)
+
     def key_for(level: int, idx: int) -> Path:
-        return out_dir / f"reduce-{level}-{idx}.txt"
+        return out_dir / f"reduce-{fp}-{level}-{idx}.txt"
 
     level = 0
     idx = 0
@@ -193,21 +241,21 @@ def run_reduce(
         dest = key_for(level, idx)
         if not dest.exists():
             joined = "\n\n".join(f"- {it['summary']}" for it in batch)
-            dest.write_text(client.chat(REDUCE_SYSTEM, joined), encoding="utf-8")
+            _write_atomic(dest, client.chat(REDUCE_SYSTEM, joined))
         idx += 1
     if idx == 1:
         return key_for(0, 0).read_text(encoding="utf-8")
 
     while True:
         level += 1
-        parts = sorted(out_dir.glob(f"reduce-{level - 1}-*.txt"))
+        parts = sorted(out_dir.glob(f"reduce-{fp}-{level - 1}-*.txt"), key=_part_index)
         payloads = [{"summary": p.read_text(encoding="utf-8")} for p in parts]
         idx = 0
         for batch in iter_batches(payloads, batch_chars, text_key="summary"):
             dest = key_for(level, idx)
             if not dest.exists():
                 joined = "\n\n".join(f"- {it['summary']}" for it in batch)
-                dest.write_text(client.chat(REDUCE_SYSTEM, joined), encoding="utf-8")
+                _write_atomic(dest, client.chat(REDUCE_SYSTEM, joined))
             idx += 1
         if idx == 1:
             return key_for(level, 0).read_text(encoding="utf-8")

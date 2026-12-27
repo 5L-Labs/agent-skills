@@ -18,9 +18,11 @@ Config via env:
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -34,6 +36,13 @@ class LLMError(RuntimeError):
 
 class _CurlHTTPError(Exception):
     code = 0
+
+
+def _model_ids(body: object, host: str) -> list:
+    """Extract model ids from a /v1/models body, normalizing bad shapes."""
+    if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+        raise LLMError(f"{host} /v1/models response is malformed")
+    return [m.get("id") for m in body["data"] if isinstance(m, dict)]
 
 
 class ChatClient:
@@ -57,7 +66,10 @@ class ChatClient:
         self.api_key = api_key or os.environ.get("SUMMARIZE_LLM_API_KEY") or ""
         timeout_ms = int(os.environ.get("SUMMARIZE_TIMEOUT_MS", "120000"))
         self.timeout = timeout if timeout is not None else timeout_ms / 1000.0
-        self.max_tokens = max_tokens or int(os.environ.get("SUMMARIZE_MAX_TOKENS", "2048"))
+        self.max_tokens = (
+            max_tokens if max_tokens is not None
+            else int(os.environ.get("SUMMARIZE_MAX_TOKENS", "2048"))
+        )
         self.max_retries = (
             max_retries
             if max_retries is not None
@@ -74,10 +86,13 @@ class ChatClient:
         try:
             req = urllib.request.Request(f"{self.host}/v1/models", headers=headers)
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # nosec B310
-                return [m.get("id") for m in json.loads(resp.read()).get("data", [])]
+                return _model_ids(json.loads(resp.read()), self.host)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read()[:200].decode("utf-8", "ignore")
+            raise LLMError(f"{self.host} returned {exc.code}: {detail}") from exc
         except OSError:
             body = self._curl("GET", f"{self.host}/v1/models", None, headers)
-            return [m.get("id") for m in body.get("data", [])]
+            return _model_ids(body, self.host)
 
     def chat(self, system: str, user: str, *, temperature: float = 0.2) -> str:
         """One completion; returns the assistant text. Raises LLMError on failure."""
@@ -122,7 +137,17 @@ class ChatClient:
                         method="POST",
                     )
                     with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # nosec B310
-                        body = json.loads(resp.read())
+                        raw = resp.read()
+                    try:
+                        body = json.loads(raw)
+                    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                        raise LLMError(
+                            f"{self.host} returned non-JSON on a 2xx: {raw[:120]!r}"
+                        ) from exc
+                    if not isinstance(body, dict):
+                        raise LLMError(
+                            f"{self.host} returned a non-object body: {str(body)[:120]}"
+                        )
                 except urllib.error.HTTPError as exc:
                     detail = exc.read()[:200].decode("utf-8", "ignore")
                     last = LLMError(f"{self.host} returned {exc.code}: {detail}")
@@ -140,7 +165,9 @@ class ChatClient:
                     body = self._curl("POST", url, payload, headers)
                 except _CurlHTTPError as exc:
                     last = LLMError(str(exc))
-                    if not 500 <= exc.code < 600:
+                    # code 0 = transport failure (no HTTP status at all);
+                    # 5xx = server error. Both are retryable. 4xx is not.
+                    if 400 <= exc.code < 500:
                         raise last from exc
                 except (OSError, subprocess.SubprocessError) as exc:
                     last = LLMError(f"curl transport failed: {exc}")
@@ -151,27 +178,44 @@ class ChatClient:
         raise last or LLMError(f"{self.host} request failed")
 
     def _curl(self, method: str, url: str, payload: dict | None, headers: dict) -> dict:
-        """One request over the curl binary. Raises _CurlHTTPError on 4xx/5xx."""
-        args = ["curl", "-s", "-X", method, "-m", str(int(self.timeout))]
-        for h, v in headers.items():
-            args += ["-H", f"{h}: {v}"]
-        if payload is not None:
-            args += ["--data-binary", json.dumps(payload)]
-        r = subprocess.run(
-            [*args, "-w", "\n%{http_code}", url],
-            capture_output=True, text=True, timeout=self.timeout + 5,
-        )
+        """One request over the curl binary. Raises _CurlHTTPError on 4xx/5xx and
+        transport failures (code 0). Headers go through a 0600 temp file and the
+        body through stdin so secrets and prompts never appear in argv."""
+        fd, hdr_path = tempfile.mkstemp(prefix="summarize-hdr-", suffix=".txt")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write("".join(f"{h}: {v}\n" for h, v in headers.items()))
+            args = [
+                "curl", "-s", "-X", method, "-m", str(int(self.timeout)),
+                "-H", f"@{hdr_path}",
+            ]
+            stdin_text = None
+            if payload is not None:
+                args += ["--data-binary", "@-"]
+                stdin_text = json.dumps(payload)
+            r = subprocess.run(
+                [*args, "-w", "\n%{http_code}", url],
+                input=stdin_text, capture_output=True, text=True,
+                timeout=self.timeout + 5,
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(hdr_path)
         raw = r.stdout
         body_text, sep, code_text = raw.rpartition("\n")
         if not sep or not code_text.strip().isdigit():
-            raise LLMError(f"curl transport got no HTTP status: {r.stderr[:120]}")
+            # No HTTP status at all: connection refused, timeout, DNS failure.
+            err = _CurlHTTPError(f"curl transport got no HTTP status: {r.stderr[:120]}")
+            raise err
         code = int(code_text.strip())
+        if code >= 400:
+            err = _CurlHTTPError(f"{self.host} returned {code}: {body_text[:200]}")
+            err.code = code
+            raise err
         try:
             body = json.loads(body_text)
         except json.JSONDecodeError as exc:
-            raise LLMError(f"{self.host} returned non-JSON ({code})") from exc
-        if code >= 400:
-            err = _CurlHTTPError(f"{self.host} returned {code}: {str(body)[:200]}")
-            err.code = code
-            raise err
+            raise LLMError(f"{self.host} returned non-JSON ({code}): {body_text[:120]!r}") from exc
+        if not isinstance(body, dict):
+            raise LLMError(f"{self.host} returned a non-object body ({code})")
         return body
