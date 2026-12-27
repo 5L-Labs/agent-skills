@@ -13,6 +13,7 @@ import logging
 import os
 import random
 import re
+import unicodedata
 import subprocess
 import sys
 import time
@@ -70,9 +71,11 @@ def _score(print_title: str, web_title: str) -> float:
     return max(sm, jaccard)
 
 
-def _byline_surnames(byline: str) -> set[str]:
-    """Extract lowercased surnames from messy bylines.
-    Handles: 'By Jamie Dimon Jamie Dimon is the...', 'jo.ellison@ft.com', 'JOHN SMITH — LONDON'.
+def _clean_byline(byline: str) -> str:
+    """Strip emails, bio sentences, trailing editorial notes, locations, 'By' prefix.
+
+    Handles: 'By Jamie Dimon Jamie Dimon is the...', 'jo.ellison@ft.com',
+    'JOHN SMITH — LONDON', 'By Signe Johansen Variations: oranges and grapefruit...'.
     """
     # Strip emails
     byline = re.sub(r"\S+@\S+", "", byline)
@@ -80,11 +83,50 @@ def _byline_surnames(byline: str) -> set[str]:
     byline = re.sub(r"\s+(is |was |are |has )[^,]*", "", byline, flags=re.IGNORECASE)
     # Strip locations after —
     byline = re.sub(r"—[A-Z ]+$", "", byline)
+    # Strip trailing editorial/recipe notes introduced by 'Word: ...'
+    # ('Signe Johansen Variations: oranges and grapefruit are also excellent...')
+    byline = re.sub(r"\s+[A-Z][a-zA-Z']*\s*:.*$", "", byline)
     # Strip "By" prefix
     byline = re.sub(r"^by\s+", "", byline, flags=re.IGNORECASE)
+    return byline.strip()
+
+
+def _byline_surnames(byline: str) -> set[str]:
+    """Extract lowercased surnames from messy bylines."""
+    byline = _clean_byline(byline)
     words = re.findall(r"[A-Za-z]{2,}", byline)
     # Surnames tend to be capitalized and > 2 chars; grab all words that could be names
     return {w.lower() for w in words if w[0].isupper()}
+
+
+def _byline_full_names(byline: str) -> list[str]:
+    """Extract full-name sequences ('Signe Johansen') from a messy byline,
+    in byline order — the leading name is the author, later capitalized words
+    are usually notes. Repeated names ('Jamie Dimon Jamie Dimon') collapse."""
+    byline = _clean_byline(byline)
+    # PressReader text carries soft hyphens and accented letters that the
+    # ASCII token regex would mangle ('Sofia­berg', 'José' → 'Jos').
+    byline = unicodedata.normalize(
+        "NFKD", byline.replace("\u00ad", "").replace("\u00a0", " "))
+    byline = "".join(c for c in byline if not unicodedata.combining(c))
+    tokens = re.findall(r"[A-Za-z']+", byline)
+    names: list[str] = []
+    i = 0
+    while i < len(tokens):
+        if not tokens[i][:1].isupper() or tokens[i].lower() == "and":
+            i += 1
+            continue
+        seq: list[str] = []
+        while (i < len(tokens) and tokens[i][:1].isupper()
+               and tokens[i].lower() != "and"):
+            seq.append(tokens[i])
+            i += 1
+        # Collapse an exact repetition of the same name ('Jamie Dimon Jamie Dimon')
+        while len(seq) >= 4 and len(seq) % 2 == 0 and seq[: len(seq) // 2] == seq[len(seq) // 2:]:
+            seq = seq[: len(seq) // 2]
+        if len(seq) >= 2:
+            names.append(" ".join(seq).lower())
+    return list(dict.fromkeys(names))
 
 
 def _is_generic_title(title: str) -> bool:
@@ -340,14 +382,15 @@ def match_stories(
                     print_text, results, ft_binary
                 )
 
-            # Strategy 2: author-scoped search (surname + ±7-day date window)
+            # Strategy 2: author-scoped search (leading byline name + ±7-day date window)
             if body_best_score < 0.70 and print_surnames:
-                primary_surname = max(print_surnames, key=len)
+                full_names = _byline_full_names(e.get("byline") or "")
+                query_name = full_names[0] if full_names else max(print_surnames, key=len)
                 date_from = (issue_date - timedelta(days=7)).isoformat()
                 date_to = (issue_date + timedelta(days=1)).isoformat()
                 _throttle()
                 rc2, author_results = _run_ft_search(
-                    primary_surname, 20, ft_binary,
+                    query_name, 20, ft_binary,
                     date_from=date_from, date_to=date_to,
                 )
                 if rc2 == 2:
