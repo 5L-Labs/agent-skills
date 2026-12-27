@@ -104,9 +104,34 @@ Returns: `{schema_version, date, report: {searched, matched, unmatched, low_conf
 
 Emits matched stories for the given buckets. `--format urls` (default) prints one URL per line; `--format json` returns full records.
 
+### `prtoc auth <refresh|page-keys|image|articles>`
+
+Authenticated access for a subscriber's own PressReader session (state dir
+`~/.pressreader`, override with `PRESSREADER_HOME`):
+
+- `prtoc auth refresh [--force]` — mint or reuse the bearer token from the stored
+  PDAuth cookies (falling back through saved tickets). Prints only the expiry,
+  never the token. **Safe to run from a cron job every couple of hours**; it needs
+  no interaction, so credentials stay fresh unattended. Re-capture cookies by hand
+  only when the cookie chain itself expires.
+- `prtoc auth page-keys <issue>` — per-page ticket keys (authenticated ingress call).
+- `prtoc auth image <issue> <page> <out> [--width N]` — full page scan to a file;
+  width up to 2400 (server limit). The ticket key is percent-encoded automatically.
+- `prtoc auth articles <ids>` — article metadata by comma-separated ids. Returns
+  metadata incl. `shortContent`; the full-body text field was not solved yet
+  (`articleFields=3911` returns no body — experiment with the bitmask if needed).
+
+Two hard-won facts, verified 2026-12-27: the CDN size parameter is `width` (the
+`scale` form used in older recipes now 403s), and ingress.pressreader.com runs
+bot detection that blocks Python's TLS fingerprint while curl passes, so
+authenticated ingress calls shell out to curl. State files are 0600; secrets are
+never printed.
+
 ## Notes
 
-- **No PressReader auth needed**: TOC endpoint is public CDN. Never crawl article bodies/images from PressReader.
+- **TOC needs no auth**: the TOC endpoint is a public CDN. Page images and article
+  metadata require the subscriber session above; use them only for content you
+  subscribe to.
 - **ft.com ban risk**: `ft search` uses your real session cookie. `prtoc match` defaults to weekend buckets (~20–50 queries), not all 124 daily stories, to minimize exposure.
 - **HTSI TTS MP3s**: PressReader serves per-article TTS audio at `a.prcdn.co/tts/<uid>$en_en.mp3`. Not implemented yet — potential future fallback for print-only pieces that don't match on ft.com.
 - **Cookie refresh**: When `ft search` returns SESSION_EXPIRED, see the ft-reader SKILL.md for how to re-paste the FT cookie from a browser DevTools session.

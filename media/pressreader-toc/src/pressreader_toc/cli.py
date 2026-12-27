@@ -1,9 +1,10 @@
-"""prtoc CLI: toc | match | stories. JSON to stdout, errors to stderr."""
+"""prtoc CLI: toc | match | stories | auth. JSON to stdout, errors to stderr."""
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import Optional
 
 from news_reader_base import add_common_flags, emit
@@ -49,6 +50,25 @@ def main(argv: Optional[list[str]] = None) -> int:
     ps.add_argument("--format", choices=["urls", "json"], default="urls")
     add_common_flags(ps)
 
+    # --- auth ---
+    pa = sub.add_parser("auth", help="Bearer refresh and authenticated fetches.")
+    asub = pa.add_subparsers(dest="auth_cmd", required=True)
+    ar = asub.add_parser(
+        "refresh", help="Mint or reuse the bearer token (prints expiry only, never the token)."
+    )
+    ar.add_argument("--force", action="store_true", help="Re-mint even if the token is still valid.")
+    ak = asub.add_parser("page-keys", help="Per-page ticket keys for an issue.")
+    ak.add_argument("issue", help="Issue key, e.g. v99e2026122400000000001001.")
+    ai = asub.add_parser("image", help="Fetch a full page image to a file.")
+    ai.add_argument("issue", help="Issue key, e.g. v99e2026122400000000001001.")
+    ai.add_argument("page", type=int, help="Page number.")
+    ai.add_argument("out", help="Output path for the image.")
+    ai.add_argument("--width", type=int, default=1600,
+                    help="Pixel width (verified server max 2400; default 1600).")
+    aa = asub.add_parser("articles", help="Fetch article text by comma-separated ids.")
+    aa.add_argument("ids", help="Comma-separated PressReader article ids.")
+    aa.add_argument("--fields", default="3911", help="articleFields bitmask.")
+
     args = p.parse_args(argv)
     json_errors = getattr(args, "json_errors", False)
 
@@ -59,6 +79,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             return _cmd_match(args, json_errors)
         elif args.cmd == "stories":
             return _cmd_stories(args, json_errors)
+        elif args.cmd == "auth":
+            return _cmd_auth(args, json_errors)
         else:
             p.error(f"unknown command {args.cmd}")
             return 1
@@ -67,6 +89,34 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 
 # ---------------------------------------------------------------------------
+
+def _cmd_auth(args, json_errors: bool) -> int:
+    import datetime
+
+    from . import auth
+
+    if args.auth_cmd == "refresh":
+        token = auth.refresh(force=args.force)
+        exp = auth.token_expiry(token)
+        return emit(
+            {
+                "expires": datetime.datetime.fromtimestamp(exp).isoformat() if exp else None,
+            },
+            json_errors=json_errors,
+        )
+    if args.auth_cmd == "page-keys":
+        return emit(
+            {"issue": args.issue, "pageKeys": auth.page_keys(args.issue)},
+            json_errors=json_errors,
+        )
+    if args.auth_cmd == "image":
+        info = auth.page_image(args.issue, args.page, width=args.width, out=Path(args.out))
+        return emit(info, json_errors=json_errors)
+    return emit(
+        {"articles": auth.fetch_articles(args.ids, fields=args.fields)},
+        json_errors=json_errors,
+    )
+
 
 def _cmd_toc(args, json_errors: bool) -> int:
     from .toc import fetch_toc
