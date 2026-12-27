@@ -1,7 +1,7 @@
 ---
 name: wsj-reader
 description: Read WSJ headlines, articles and read-to-me audio; session cookie required.
-version: 0.3.0
+version: 0.4.0
 author: Nick Lange
 license: Apache-2.0
 metadata:
@@ -92,17 +92,32 @@ The skill caches the audio-resolution call for 30 days alongside the MP3.
 - **Cookie-free homepage is dead (as of ~2026-10-01).** WSJ put a 401 bot-challenge
   wall on `https://www.wsj.com/` HTML; `headlines` default (`--via homepage`) now
   exits 4 NETWORK on datacenter IPs. Use `--via graphql` with the cookie instead.
+- **GraphQL persisted-query hashes rotate with WSJ deploys.** The skill resolves
+  the current `summaryCollectionContent` hash from Calibre's `wsj.recipe`
+  (cached 24h) instead of maintaining one; when GitHub is unreachable it falls
+  back to a pinned hash, and a cached hash the gateway rejects triggers one
+  recipe re-fetch. A persisted hash only registers with the exact query text
+  it was captured for — the calibre hash takes `{"id": <collection>}`
+  variables (limit applied client-side), the pinned hash the legacy
+  `articleLimitPerCollection` shape.
 - **GraphQL `--limit` > 10 risks a 403 → misleading `SESSION_EXPIRED` (exit 2).**
   WSJ's gateway treats `articleLimitPerCollection` above the ceiling 10 as scraping
   (verified: 3/5/10 pass, 15/20 blocked; 11–14 untested — the ceiling is the highest
   verified-safe value). The cookie is fine. As of 0.3.0 the graphql transport
   self-heals: on a 403 above the ceiling it retries once at `--limit 10` and adds a
   `graphql_note` to the payload. If you see SESSION_EXPIRED at limit ≤ 10, THAT is
-  a real cookie expiry — re-paste.
+  a real cookie expiry — re-paste. (This only applies to the pinned-hash
+  fallback path; the calibre hash takes no limit variable.)
 - `daily-headlines.py` tries homepage first, falls back to graphql at `--limit 10`.
 
 ## Version History
 
+- 0.4.0 (2026-12-26): WSJ rotated the persisted-query hash again (the 2026-10-07
+  hash returns `PersistedQueryNotFound`). The graphql transport now resolves the
+  hash from Calibre's wsj.recipe (24h cache), falls back to the pinned hash when
+  GitHub is unreachable, and re-fetches once when a cached hash goes stale. The
+  calibre hash returns the mobileSummary shape — headline/byline/image extraction
+  learned it.
 - 0.3.0 (2026-10-07): GraphQL transport now downshifts limit-triggered 403s and retries at ceiling 10 (`graphql_note` in payload); 403 at safe limits still raises SESSION_EXPIRED.
 - 0.2.1 (2026-10-07): Homepage transport blocked (401 bot wall, ~2026-10-01);
   documented graphql limit ceiling (≤10) and SESSION_EXPIRED false-positive.
